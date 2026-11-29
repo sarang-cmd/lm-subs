@@ -94,6 +94,7 @@ function page({
   body,
   jsonLdTypes = ["WebPage"],
   current,
+  clientApp = false,
 }) {
   const canonical = `${SITE}${route}`;
   const graph = [
@@ -223,8 +224,7 @@ ${body}
 ${FOOTER}
     </div>
 
-    <script type="module" src="/app.js?v=${APP_BUNDLE_VERSION}"></script>
-  </body>
+${clientApp ? `    <script type="module" src="/app.js?v=${APP_BUNDLE_VERSION}"></script>\n` : ""}  </body>
 </html>
 `;
 
@@ -301,6 +301,7 @@ results.push(
     file: "welcome.html",
     route: "/welcome",
     current: "/welcome",
+    clientApp: true,
     title: "LM Subs installed: finish the two minute setup | LM Subs",
     description:
       "The page Chrome opens after LM Subs installs. Pin the extension, save one free speech-to-text key, and turn on captions for NotebookLM Video Overviews and Audio Overviews.",
@@ -335,6 +336,7 @@ results.push(
     file: "setup.html",
     route: "/setup",
     current: "/setup",
+    clientApp: true,
     title: "Interactive setup wizard for LM Subs | LM Subs",
     description:
       "Two-way setup wizard that detects the LM Subs extension, verifies toolbar pinning, saves a free speech-to-text key, and turns on captions for Google NotebookLM.",
@@ -372,6 +374,7 @@ results.push(
     file: "stats.html",
     route: "/stats",
     current: "/stats",
+    clientApp: true,
     title: "Statistics and metrics for NotebookLM captions | LM Subs",
     description:
       "Caption volume, spoken audio indexed, upload bytes avoided, median caption speed, provider share, and NotebookLM workspace metrics, reported identically on the website, settings page, and toolbar popup.",
@@ -414,6 +417,7 @@ results.push(
     file: "metrics.html",
     route: "/metrics",
     current: "/metrics",
+    clientApp: true,
     title: "Public project metrics and contribution graphs | LM Subs",
     description:
       "Explore public GitHub activity and anonymous website download requests for LM Subs, with weekly commits, contribution calendars, contributors, and download requests by country.",
@@ -443,6 +447,7 @@ results.push(
     file: "library.html",
     route: "/library",
     current: "/library",
+    clientApp: true,
     title: "Cloud library and sync for LM Subs transcripts | LM Subs",
     description:
       "Sign in with Google, GitHub, or email and choose exactly what syncs: encrypted API keys, transcripts, captions, and preferences, hosted by the project author on Neon Postgres.",

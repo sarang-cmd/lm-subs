@@ -4,9 +4,9 @@
  */
 export const PROJECT_STATS = Object.freeze({
   "version": "0.2.9",
-  "totalLoc": 175978,
-  "nonBlankLoc": 170650,
-  "sourceFiles": 1159,
+  "totalLoc": 55594,
+  "nonBlankLoc": 50919,
+  "sourceFiles": 137,
   "automatedTests": 149,
   "testSuites": 22,
   "sttProviders": 12,
@@ -31,28 +31,20 @@ export const PROJECT_STATS = Object.freeze({
   "activeBuildDays": 2,
   "subsystems": [
     {
-      "id": "docs_schema_tooling",
-      "label": "SQL Schema, Build Pipeline & Documentation",
-      "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
-      "files": 1048,
-      "loc": 125667,
-      "sharePct": 71.4
-    },
-    {
       "id": "mv3_extension",
       "label": "Chrome MV3 Extension & Player Overlay",
       "detail": "Service worker, closed-ShadowRoot player bar, styler, transcript drawer, popup, and settings",
       "files": 9,
       "loc": 14641,
-      "sharePct": 8.3
+      "sharePct": 26.3
     },
     {
       "id": "ui_markup_styles",
       "label": "Editorial Stylesheets, HTML & Vectors",
       "detail": "Shared alabaster/graphite/cobalt token system, responsive split layouts, and brand SVG assets",
       "files": 36,
-      "loc": 9514,
-      "sharePct": 5.4
+      "loc": 9509,
+      "sharePct": 17.1
     },
     {
       "id": "core_engine",
@@ -60,7 +52,7 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "MP4 audio demuxer, cue reflow, smart chapters, 12 BYOK speech adapters, and SHA-256 updater",
       "files": 19,
       "loc": 7932,
-      "sharePct": 4.5
+      "sharePct": 14.3
     },
     {
       "id": "web_app",
@@ -68,15 +60,23 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "Interactive screening stage, cloud vault, inline cue editor, notifications, guide, and stats views",
       "files": 19,
       "loc": 7887,
-      "sharePct": 4.5
+      "sharePct": 14.2
     },
     {
       "id": "test_suite",
       "label": "Automated E2E, Crypto & Guardrail Tests",
       "detail": "End-to-end MV3 pipeline, PGlite SQL sync, AES-256-GCM isolation, SHA-256 zip, and UI guardrails",
       "files": 22,
-      "loc": 7552,
-      "sharePct": 4.3
+      "loc": 7558,
+      "sharePct": 13.6
+    },
+    {
+      "id": "docs_schema_tooling",
+      "label": "SQL Schema, Build Pipeline & Documentation",
+      "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
+      "files": 26,
+      "loc": 5282,
+      "sharePct": 9.5
     },
     {
       "id": "cloud_api",
@@ -84,51 +84,51 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "OAuth 2.0, passwordless 6-digit email auth, HKDF + AES-256-GCM key vault, sync, and telemetry",
       "files": 6,
       "loc": 2785,
-      "sharePct": 1.6
+      "sharePct": 5
     }
   ],
   "languages": [
     {
-      "label": "Config & Manifest (.json)",
-      "files": 1032,
-      "loc": 120960,
-      "sharePct": 68.7
-    },
-    {
       "label": "JavaScript / ESM (.js, .mjs)",
       "files": 66,
-      "loc": 36446,
-      "sharePct": 20.7
+      "loc": 36457,
+      "sharePct": 65.6
     },
     {
       "label": "React JSX (.jsx)",
       "files": 19,
       "loc": 7887,
-      "sharePct": 4.5
+      "sharePct": 14.2
     },
     {
       "label": "HTML & Vector SVG (.html, .svg)",
       "files": 33,
-      "loc": 5113,
-      "sharePct": 2.9
+      "loc": 5108,
+      "sharePct": 9.2
     },
     {
       "label": "CSS Design System (.css)",
       "files": 2,
       "loc": 4293,
-      "sharePct": 2.4
+      "sharePct": 7.7
     },
     {
       "label": "Documentation (.md)",
       "files": 6,
-      "loc": 1125,
-      "sharePct": 0.6
+      "loc": 1135,
+      "sharePct": 2
+    },
+    {
+      "label": "Config & Manifest (.json)",
+      "files": 10,
+      "loc": 560,
+      "sharePct": 1
     },
     {
       "label": "PostgreSQL Schema (.sql)",
       "files": 1,
       "loc": 154,
-      "sharePct": 0.1
+      "sharePct": 0.3
     }
   ]
 });
