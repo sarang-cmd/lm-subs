@@ -146,6 +146,16 @@ Naive transcription tools upload entire 50 to 120 MB HD `.mp4` video files or in
 
 ---
 
+## Website delivery and bandwidth
+
+The public website is static-first on Vercel. Its crawlable HTML shells include page content directly, so `/guide`, `/about`, `/privacy.html`, `/privacy-policy.html`, and `/terms.html` do not download the React application. Interactive routes such as `/`, `/welcome`, `/setup`, `/stats`, `/metrics`, and `/library` load the app; secondary views are split into hashed chunks and fetched only when needed. Every generated shell fingerprints the app URL so browsers request a fresh bundle after a build.
+
+Product screenshots prefer WebP with PNG fallbacks and use native lazy loading. Vercel cache rules keep app assets and hashed chunks reusable, cache general images for one day, and revalidate release pointers frequently. Version-labeled ZIPs use a shorter cache because the packaging pipeline can rebuild an archive without changing the extension version. User-specific `/api` responses are not given public cache headers.
+
+Fast Origin Transfer is a project-level usage measure, not a URL-level diagnosis. A high aggregate does not establish whether HTML, images, release downloads, API responses, or another request class caused the transfer. Check Vercel's Usage breakdown after deploying delivery changes. A project pause for plan or fair-use reasons is enforced by Vercel; code changes can reduce future transfer but cannot erase usage already counted.
+
+---
+
 ## Hosted account and opt-in cloud sync
 
 End users never self-host a database or configure a server URL. Sign in from the extension or web app using **Google**, **GitHub**, or a **passwordless 6-digit email code**:
@@ -199,7 +209,7 @@ Configure one key or stack multiple providers in priority order for automatic `H
 ```bash
 npm install          # Install dependencies (0 vulnerabilities)
 npm run assets       # Render SVG/PNG brand marks, favicons, badges, diagram, and 4 screenshots
-npm run build        # Bundle all 5 MV3 extension entrypoints + React web app (docs/app.js)
+npm run build        # Bundle 5 MV3 entrypoints + static-first web app and hashed lazy chunks
 npm run zip          # Rebuild bundles and package docs/releases/lm-subs-v0.2.9.zip
 npm test             # Run unit, security, speed, export, and PGlite Postgres E2E tests
 npm start            # Start unified Web App + /api/* Hono server on http://0.0.0.0:4173

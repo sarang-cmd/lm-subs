@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 
-test("public web app lazy-loads secondary views and fingerprints the entry bundle", () => {
+test("public web delivery keeps informational pages static and fingerprints interactive bundles", () => {
   const entry = read("docs/app.js");
   const homepage = read("docs/index.html");
   const shellBuilder = read("scripts/build-shells.mjs");
@@ -31,6 +31,12 @@ test("public web app lazy-loads secondary views and fingerprints the entry bundl
   assert.ok(chunks.length >= 8, "lazy views should be emitted as separate chunks");
   assert.ok(entry.includes('import("./chunks/'));
   assert.ok(homepage.includes(`/app.js?v=${bundleVersion}`));
+  for (const page of ["guide.html", "about.html", "privacy.html", "privacy-policy.html", "terms.html"]) {
+    assert.ok(!read(`docs/${page}`).includes("/app.js"), `${page} stays HTML-only`);
+  }
+  for (const page of ["welcome.html", "setup.html", "stats.html", "metrics.html", "library.html"]) {
+    assert.ok(read(`docs/${page}`).includes(`/app.js?v=${bundleVersion}`), `${page} loads the interactive app`);
+  }
   for (const htmlFile of htmlFiles) {
     const html = fs.readFileSync(htmlFile, "utf8");
     const appScripts = [...html.matchAll(/src=[\"']([^\"']*\/app\.js(?:\?[^\"']*)?)[\"']/g)];
