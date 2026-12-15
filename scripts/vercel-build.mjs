@@ -163,7 +163,14 @@ fs.writeFileSync(
         {
           src: "^/releases/latest\\.json$",
           headers: {
-            "Cache-Control": "public, max-age=300, stale-while-revalidate=3600",
+            "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+          },
+          continue: true,
+        },
+        {
+          src: "^/styles\\.css$",
+          headers: {
+            "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
           },
           continue: true,
         },

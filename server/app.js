@@ -520,7 +520,7 @@ export function createSyncApp({
     } catch {
       // Keep fallback metadata
     }
-    c.header("Cache-Control", "no-store, max-age=0");
+    c.header("Cache-Control", "public, s-maxage=300, stale-while-revalidate=3600");
     return c.json({ ok: true, ...meta });
   });
 
