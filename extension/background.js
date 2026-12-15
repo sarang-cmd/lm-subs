@@ -1689,7 +1689,19 @@ async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = 15e3) {
     }, timeoutMs);
   });
   try {
-    return await Promise.race([requestPromise, timeoutPromise]);
+    const res = await Promise.race([requestPromise, timeoutPromise]);
+    if (res && typeof res.arrayBuffer === "function" && res.body != null && res.status !== 204 && res.status !== 205 && res.status !== 304) {
+      const body = await Promise.race([res.arrayBuffer(), timeoutPromise]);
+      const headers = new Headers(res.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers
+      });
+    }
+    return res;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -4780,7 +4792,7 @@ function planCloudSyncPush({
   const prefsHash = hashSyncPayload(syncPrefs);
   const settingsHash = hashSyncPayload(localSettings || {});
   const apiKeysHash = hashSyncPayload(localKeys || {});
-  const subtitleEntries = (Array.isArray(localSubtitles) ? localSubtitles : []).slice(0, 35).filter(
+  const subtitleEntries = (Array.isArray(localSubtitles) ? localSubtitles : []).slice(0, 60).filter(
     (sub) => sub?.cacheKey && Array.isArray(sub.cues) && sub.cues.length > 0
   ).map((sub) => compactSubtitleForSync(sub)).map((payload) => ({
     cacheKey: payload.cacheKey,
@@ -4827,7 +4839,8 @@ function refreshCloudSyncPushState(prevState, {
   syncPrefs = {},
   localSettings = {},
   localKeys = {},
-  localSubtitles = []
+  localSubtitles = [],
+  pulledSubtitles = []
 } = {}) {
   const base = normalizeCloudSyncPushState(prevState) || {
     initialized: false,
@@ -4838,17 +4851,30 @@ function refreshCloudSyncPushState(prevState, {
     pendingDeletedProviders: [],
     pendingDeletedCacheKeys: []
   };
-  const subtitleHashes = { ...base.subtitleHashes || {} };
-  for (const sub of Array.isArray(localSubtitles) ? localSubtitles : []) {
-    if (!sub?.cacheKey || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
-    const payload = compactSubtitleForSync(sub);
-    subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+  const pulledKeys = new Set(
+    (Array.isArray(pulledSubtitles) ? pulledSubtitles : []).map((sub) => sub?.cacheKey).filter((key) => typeof key === "string" && key)
+  );
+  const transcriptSyncOn = syncPrefs?.syncTranscripts !== false;
+  let subtitleHashes = {};
+  if (transcriptSyncOn) {
+    subtitleHashes = { ...base.subtitleHashes || {} };
+    const localByKey = new Map(
+      (Array.isArray(localSubtitles) ? localSubtitles : []).filter((sub) => sub?.cacheKey).map((sub) => [sub.cacheKey, sub])
+    );
+    for (const key of pulledKeys) {
+      const sub = localByKey.get(key);
+      if (!sub || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
+      const payload = compactSubtitleForSync(sub);
+      subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+    }
   }
   return {
     initialized: true,
     prefsHash: hashSyncPayload(syncPrefs || {}),
-    settingsHash: syncPrefs?.syncSettings === false ? base.settingsHash : hashSyncPayload(localSettings || {}),
-    apiKeysHash: syncPrefs?.syncApiKeys === false ? base.apiKeysHash : hashSyncPayload(localKeys || {}),
+    // A category disabled on the server clears its baseline so enabling it
+    // later uploads local data instead of assuming a rejected push landed.
+    settingsHash: syncPrefs?.syncSettings === false ? "" : hashSyncPayload(localSettings || {}),
+    apiKeysHash: syncPrefs?.syncApiKeys === false ? "" : hashSyncPayload(localKeys || {}),
     subtitleHashes,
     pendingDeletedProviders: base.pendingDeletedProviders || [],
     pendingDeletedCacheKeys: base.pendingDeletedCacheKeys || []
@@ -5389,7 +5415,14 @@ ${message}`.trim() : message
       return null;
     }
   }
-  async function runBidirectionalCloudSync({
+  let cloudSyncTail = Promise.resolve();
+  function runBidirectionalCloudSync(options = {}) {
+    const run = cloudSyncTail.catch(() => {
+    }).then(() => runBidirectionalCloudSyncInternal(options));
+    cloudSyncTail = run;
+    return run;
+  }
+  async function runBidirectionalCloudSyncInternal({
     deletedProviders = [],
     deletedCacheKeys = [],
     pushOnly = false,
@@ -5556,7 +5589,8 @@ ${message}`.trim() : message
         syncPrefs: mergedPrefs,
         localSettings: mergedSettings,
         localKeys: mergedKeys,
-        localSubtitles: mergedSubtitles
+        localSubtitles: mergedSubtitles,
+        pulledSubtitles: Array.isArray(pullRes.subtitles) ? pullRes.subtitles : []
       });
     }
     const updatedProfile = await saveCloudSyncProfile(
@@ -7541,17 +7575,35 @@ function installBackgroundAutomation(dispatcher, {
   const invoke = (msg) => new Promise((resolve) => {
     dispatcher(msg, {}, (res) => resolve(res));
   });
-  const scheduleAlarms = () => {
-    try {
-      alarmsApi?.create?.(ALARM_NAMES.UPDATE_CHECK, {
+  const alarmSpecs = [
+    [
+      ALARM_NAMES.UPDATE_CHECK,
+      {
         delayInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
         periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES
-      });
-      alarmsApi?.create?.(ALARM_NAMES.CLOUD_SYNC, {
+      }
+    ],
+    [
+      ALARM_NAMES.CLOUD_SYNC,
+      {
         delayInMinutes: 1,
         periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES
-      });
-    } catch {
+      }
+    ]
+  ];
+  const scheduleAlarms = async ({ force = false } = {}) => {
+    if (!alarmsApi?.create) return;
+    for (const [name, spec] of alarmSpecs) {
+      try {
+        if (!force && typeof alarmsApi.get === "function") {
+          const existing = await alarmsApi.get(name);
+          if (existing && existing.periodInMinutes === spec.periodInMinutes) {
+            continue;
+          }
+        }
+        alarmsApi.create(name, spec);
+      } catch {
+      }
     }
   };
   scheduleAlarms();
@@ -7566,7 +7618,7 @@ function installBackgroundAutomation(dispatcher, {
     }
   });
   runtimeApi?.onStartup?.addListener?.(() => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     invoke({
       type: RUNTIME_MESSAGE.BACKGROUND_SYNC_TICK,
       includeUpdateCheck: true
@@ -7574,7 +7626,7 @@ function installBackgroundAutomation(dispatcher, {
     });
   });
   runtimeApi?.onInstalled?.addListener?.((details) => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     if (details?.reason === "install") {
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const extId = runtimeApi?.id || "";
