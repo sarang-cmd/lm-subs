@@ -469,18 +469,13 @@ export function App() {
       // Ignore
     }
     const cached = loadWebSyncCache();
-    if (
-      cached &&
-      newUser?.id &&
-      cached.userId &&
-      cached.userId !== newUser.id
-    ) {
+    if (cached && newUser?.id && cached.userId !== newUser.id) {
       clearWebSyncCache();
       clearWebNotificationsCache();
     }
     setToken(newToken);
     setUser(newUser);
-    refreshCloud(newToken);
+    // The token effect runs refreshCloud once with the new ETag state.
   }
 
   async function handleSignOut() {

@@ -111,7 +111,7 @@ export function NotificationCenter({
         hydratedOnceRef.current = true;
         const etag = res.headers.get("etag") || "";
         etagRef.current = etag;
-        if (etag) {
+        if (etag && userId) {
           saveWebNotificationsCache(undefined, {
             etag,
             notifications: data.notifications,
@@ -141,7 +141,7 @@ export function NotificationCenter({
       clearWebNotificationsCache();
       return;
     }
-    const cached = loadWebNotificationsCache(undefined, userId);
+    const cached = userId ? loadWebNotificationsCache(undefined, userId) : null;
     if (cached) {
       setCloudItems(cached.notifications);
       etagRef.current = cached.etag;
@@ -198,6 +198,7 @@ export function NotificationCenter({
   }
 
   async function handleMarkAllRead() {
+    notificationSeqRef.current += 1;
     onMarkLocalNotificationsRead?.();
     setCloudItems((prev) => prev.map((n) => ({ ...n, read: true })));
     if (token) {
@@ -220,6 +221,7 @@ export function NotificationCenter({
   }
 
   async function handleClearAll() {
+    notificationSeqRef.current += 1;
     onClearLocalNotifications?.();
     setCloudItems([]);
     if (token) {

@@ -59,11 +59,12 @@ export function loadWebSyncCache(storage, expectedUserId = "") {
   const raw = readWebCache(storage, WEB_SYNC_CACHE_KEY);
   if (!raw || typeof raw.etag !== "string" || !raw.etag) return null;
   if (!raw.data || typeof raw.data !== "object" || !raw.data.user) return null;
-  if (expectedUserId && raw.userId && raw.userId !== expectedUserId) return null;
+  const cacheUserId = String(raw.userId || raw.data.user?.id || "").trim();
+  if (expectedUserId && cacheUserId !== expectedUserId) return null;
   return {
     etag: raw.etag,
     data: raw.data,
-    userId: String(raw.userId || raw.data.user?.id || ""),
+    userId: cacheUserId,
     savedAt: Number(raw.savedAt) || 0,
   };
 }
@@ -73,10 +74,12 @@ export function saveWebSyncCache(
   { etag = "", data = null, userId = "" } = {}
 ) {
   if (!etag || !data || typeof data !== "object") return false;
+  const cacheUserId = String(userId || data.user?.id || "").trim();
+  if (!cacheUserId) return false;
   return writeWebCache(storage, WEB_SYNC_CACHE_KEY, {
     etag: String(etag),
     data,
-    userId: String(userId || data.user?.id || ""),
+    userId: cacheUserId,
     savedAt: Date.now(),
   });
 }
@@ -89,11 +92,13 @@ export function loadWebNotificationsCache(storage, expectedUserId = "") {
   const raw = readWebCache(storage, WEB_NOTIFICATIONS_CACHE_KEY);
   if (!raw || typeof raw.etag !== "string" || !raw.etag) return null;
   if (!Array.isArray(raw.notifications)) return null;
-  if (expectedUserId && raw.userId && raw.userId !== expectedUserId) return null;
+  const cacheUserId = String(raw.userId || "").trim();
+  if (!cacheUserId) return null;
+  if (expectedUserId && cacheUserId !== expectedUserId) return null;
   return {
     etag: raw.etag,
     notifications: raw.notifications,
-    userId: String(raw.userId || ""),
+    userId: cacheUserId,
     savedAt: Number(raw.savedAt) || 0,
   };
 }
@@ -103,10 +108,12 @@ export function saveWebNotificationsCache(
   { etag = "", notifications = [], userId = "" } = {}
 ) {
   if (!etag || !Array.isArray(notifications)) return false;
+  const cacheUserId = String(userId || "").trim();
+  if (!cacheUserId) return false;
   return writeWebCache(storage, WEB_NOTIFICATIONS_CACHE_KEY, {
     etag: String(etag),
     notifications,
-    userId: String(userId || ""),
+    userId: cacheUserId,
     savedAt: Date.now(),
   });
 }
