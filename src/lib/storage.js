@@ -570,10 +570,10 @@ export async function saveCachedSubtitles(entry, storageArea) {
     model: entry.model || "",
     failoverUsed: Boolean(entry.failoverUsed),
     cueCount: Array.isArray(entry.cues) ? entry.cues.length : 0,
-    durationSeconds: entry.durationSeconds || null,
-    extractedBytes: entry.extractedBytes || null,
-    originalBytes: entry.originalBytes || null,
-    latencyMs: entry.latencyMs || null,
+    durationSeconds: entry.durationSeconds ?? null,
+    extractedBytes: entry.extractedBytes ?? null,
+    originalBytes: entry.originalBytes ?? null,
+    latencyMs: entry.latencyMs ?? null,
     cues: Array.isArray(entry.cues) ? entry.cues : [],
     createdAt: nowIso,
   };
@@ -946,12 +946,15 @@ export async function mergeCloudSubtitlesIntoCache(cloudSubtitles, storageArea) 
         language: sub.language || prev?.language || "en",
         provider: sub.provider || prev?.provider || "neon-sync",
         model: sub.model || prev?.model || "",
-        failoverUsed: Boolean(prev?.failoverUsed),
+        failoverUsed:
+          sub.failoverUsed === undefined
+            ? Boolean(prev?.failoverUsed)
+            : Boolean(sub.failoverUsed),
         cueCount: sub.cues.length,
-        durationSeconds: prev?.durationSeconds || null,
-        extractedBytes: sub.extractedBytes || prev?.extractedBytes || null,
-        originalBytes: sub.originalBytes || prev?.originalBytes || null,
-        latencyMs: sub.latencyMs || prev?.latencyMs || null,
+        durationSeconds: prev?.durationSeconds ?? null,
+        extractedBytes: sub.extractedBytes ?? prev?.extractedBytes ?? null,
+        originalBytes: sub.originalBytes ?? prev?.originalBytes ?? null,
+        latencyMs: sub.latencyMs ?? prev?.latencyMs ?? null,
         cues: sub.cues,
         createdAt: sub.savedAt || new Date().toISOString(),
       };
