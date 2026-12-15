@@ -50,7 +50,7 @@ LM Subs is free and open source under the MIT license. It is an independent tool
 > Stores the user's Speech-to-Text provider preferences, API keys, optional cloud sync session, caption styling settings, and a local 35-item LRU subtitle cache in `chrome.storage.local` so previously captioned Video Overviews load immediately without repeated API calls.
 
 ### `notifications` and `alarms` Permission Justifications
-> `notifications` is used only to tell the user that caption generation finished or that a sync completed. `alarms` schedules the periodic check that keeps the cloud sync session fresh and retries a failed caption job.
+> `notifications` is used only to tell the user that caption generation finished, that a sync completed, or that a new release is available. `alarms` schedules the 30-minute background cloud sync safety net, the 5-day release metadata check, and caption job retries.
 
 ### `activeTab` Permission Justification
 > Lets the toolbar popup read the active NotebookLM tab so it can show the current notebook and start caption generation for the overview that is already open, without requesting access to every tab.
@@ -62,7 +62,13 @@ LM Subs is free and open source under the MIT license. It is an independent tool
 > Requested dynamically inside user click gestures only when the user configures a custom `localhost` Whisper endpoint, a custom Neon Sync server URL, or a custom provider base URL. The extension never requests these hosts until the user asks for them.
 
 ### Remote Code
-> **No, I am not using Remote code.** All JavaScript is bundled statically via `esbuild` inside the extension package (`script-src 'self'`). The only network calls are `fetch` requests to the hosts listed above.
+> **No, I am not using Remote code.** All JavaScript is bundled statically via `esbuild` inside the extension package (`script-src 'self'`). The extension never downloads or executes remote JavaScript. It only fetches version metadata (`docs/releases/latest.json` from GitHub raw or the GitHub latest release API, with a Vercel `/releases/latest.json` and `/api/version` fallback) to show an update notice. Manually loaded unpacked copies can optionally download the signed release ZIP to update a folder the user linked; Web Store installs update through Chrome's own extension update mechanism and never fetch code remotely.
+
+### Update checks and release metadata
+- The extension checks for updates on browser start (`runtime.onStartup`), on install or update (`runtime.onInstalled`), and then every 5 days with the existing `alarms` permission. No new Chrome permissions are requested. Offline checks fail quietly and retry on the next start or alarm.
+- Chrome Web Store installs auto-update through Chrome. The metadata check is a safety net for manually loaded copies and an early update notice.
+- Release metadata is fetched from `https://raw.githubusercontent.com/sarang-cmd/lm-subs/main/docs/releases/latest.json` and `https://api.github.com/repos/sarang-cmd/lm-subs/releases/latest`, both of which send CORS headers. If GitHub is unreachable, the extension falls back to `https://lm-subs.vercel.app/releases/latest.json` and `https://lm-subs.vercel.app/api/version`.
+- Manifest version and `latest.json` stay in sync because `scripts/package-zip.mjs` reads `extension/manifest.json` and writes `docs/releases/latest.json` with that version, build ID, and ZIP SHA-256. Bump `extension/manifest.json`, `package.json`, and `LATEST_NOTES_VERSION` in `src/lib/release-notes.js` together, run `npm run zip`, and attach the same ZIP to the GitHub release.
 
 ### Data Usage (Privacy tab checkboxes)
 - **Personalization**: No. The extension does not use personal data to personalize content.
