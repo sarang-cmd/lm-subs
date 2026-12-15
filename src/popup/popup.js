@@ -904,7 +904,7 @@ async function initPopup() {
     popupSyncNowBtn.textContent = "Syncing…";
     const res = await sendRuntime({ type: RUNTIME_MESSAGE.SYNC_NOW });
     popupSyncNowBtn.disabled = false;
-    popupSyncNowBtn.textContent = "Sync";
+    popupSyncNowBtn.textContent = "Sync now";
     if (res?.ok && res.profile) {
       syncProfile = res.profile;
       [settings, presenceMap, cacheList] = await Promise.all([
