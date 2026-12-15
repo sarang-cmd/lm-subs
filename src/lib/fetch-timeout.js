@@ -49,7 +49,29 @@ export async function fetchWithTimeout(
   });
 
   try {
-    return await Promise.race([requestPromise, timeoutPromise]);
+    const res = await Promise.race([requestPromise, timeoutPromise]);
+    // Keep the deadline active while the body is read so a stalled response
+    // body cannot hang the caller after headers arrive. All callers consume
+    // small JSON or ZIP responses; 204 and 304 replies have no body.
+    if (
+      res &&
+      typeof res.arrayBuffer === "function" &&
+      res.body != null &&
+      res.status !== 204 &&
+      res.status !== 205 &&
+      res.status !== 304
+    ) {
+      const body = await Promise.race([res.arrayBuffer(), timeoutPromise]);
+      const headers = new Headers(res.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
+    return res;
   } finally {
     if (timer) clearTimeout(timer);
   }
