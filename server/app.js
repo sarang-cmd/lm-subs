@@ -1118,7 +1118,11 @@ export function createSyncApp({
        VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
        ON CONFLICT (user_id) DO UPDATE
          SET sync_prefs_json = EXCLUDED.sync_prefs_json,
-             updated_at = NOW()`,
+             updated_at = CASE
+               WHEN lmsubs_user_settings.sync_prefs_json IS DISTINCT FROM EXCLUDED.sync_prefs_json
+               THEN NOW()
+               ELSE lmsubs_user_settings.updated_at
+             END`,
       [user.id, JSON.stringify(nextPrefs)]
     );
 
@@ -1135,7 +1139,13 @@ export function createSyncApp({
       }
       if (!nextPrefs.syncSettings) {
         await db.query(
-          "UPDATE lmsubs_user_settings SET settings_json = '{}'::jsonb WHERE user_id = $1",
+          `UPDATE lmsubs_user_settings
+           SET settings_json = '{}'::jsonb,
+               updated_at = CASE
+                 WHEN settings_json IS DISTINCT FROM '{}'::jsonb THEN NOW()
+                 ELSE updated_at
+               END
+           WHERE user_id = $1`,
           [user.id]
         );
       }
@@ -1323,7 +1333,11 @@ export function createSyncApp({
          VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE
            SET sync_prefs_json = EXCLUDED.sync_prefs_json,
-               updated_at = NOW()`,
+               updated_at = CASE
+                 WHEN lmsubs_user_settings.sync_prefs_json IS DISTINCT FROM EXCLUDED.sync_prefs_json
+                 THEN NOW()
+                 ELSE lmsubs_user_settings.updated_at
+               END`,
         [user.id, JSON.stringify(syncPreferences)]
       );
     }
@@ -1341,7 +1355,11 @@ export function createSyncApp({
          VALUES ($1, $2::jsonb, $3::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE
            SET settings_json = EXCLUDED.settings_json,
-               updated_at = NOW()`,
+               updated_at = CASE
+                 WHEN lmsubs_user_settings.settings_json IS DISTINCT FROM EXCLUDED.settings_json
+                 THEN NOW()
+                 ELSE lmsubs_user_settings.updated_at
+               END`,
         [user.id, JSON.stringify(cleanSettings), JSON.stringify(syncPreferences)]
       );
     }
@@ -1368,6 +1386,33 @@ export function createSyncApp({
         const trimmedKey = typeof rawKey === "string" ? rawKey.trim() : "";
         if (!trimmedKey) continue;
 
+        // Re-encrypting with a random IV would change the ciphertext every time.
+        // Skip the write when the stored key already decrypts to the same value
+        // so repeated pushes keep updated_at and the sync ETag stable.
+        const existingKeyRes = await db.query(
+          `SELECT ciphertext_b64, iv_b64, tag_b64
+           FROM lmsubs_user_api_keys
+           WHERE user_id = $1 AND provider_id = $2
+           LIMIT 1`,
+          [user.id, providerId.trim()]
+        );
+        if (existingKeyRes.rows[0]) {
+          try {
+            const existingPlain = decryptApiKeyForUser(
+              user.id,
+              {
+                ciphertextB64: existingKeyRes.rows[0].ciphertext_b64,
+                ivB64: existingKeyRes.rows[0].iv_b64,
+                tagB64: existingKeyRes.rows[0].tag_b64,
+              },
+              encryptionSecret
+            );
+            if (existingPlain === trimmedKey) continue;
+          } catch {
+            // Replace undecryptable legacy keys below
+          }
+        }
+
         const enc = encryptApiKeyForUser(user.id, trimmedKey, encryptionSecret);
         await db.query(
           `INSERT INTO lmsubs_user_api_keys
@@ -1378,7 +1423,12 @@ export function createSyncApp({
                  iv_b64 = EXCLUDED.iv_b64,
                  tag_b64 = EXCLUDED.tag_b64,
                  key_hint = EXCLUDED.key_hint,
-                 updated_at = NOW()`,
+                 updated_at = CASE
+                   WHEN lmsubs_user_api_keys.ciphertext_b64 IS DISTINCT FROM EXCLUDED.ciphertext_b64
+                     OR lmsubs_user_api_keys.key_hint IS DISTINCT FROM EXCLUDED.key_hint
+                   THEN NOW()
+                   ELSE lmsubs_user_api_keys.updated_at
+                 END`,
           [
             user.id,
             providerId.trim(),
@@ -1459,9 +1509,20 @@ export function createSyncApp({
                  failover_used = EXCLUDED.failover_used,
                  cues_json = EXCLUDED.cues_json,
                  updated_at = CASE
-                   WHEN lmsubs_subtitles.cues_json IS DISTINCT FROM EXCLUDED.cues_json
+                   WHEN lmsubs_subtitles.artifact_id IS DISTINCT FROM COALESCE(EXCLUDED.artifact_id, lmsubs_subtitles.artifact_id)
+                     OR lmsubs_subtitles.notebook_id IS DISTINCT FROM COALESCE(EXCLUDED.notebook_id, lmsubs_subtitles.notebook_id)
+                     OR lmsubs_subtitles.media_token IS DISTINCT FROM COALESCE(EXCLUDED.media_token, lmsubs_subtitles.media_token)
                      OR lmsubs_subtitles.title IS DISTINCT FROM EXCLUDED.title
                      OR lmsubs_subtitles.language IS DISTINCT FROM EXCLUDED.language
+                     OR lmsubs_subtitles.provider IS DISTINCT FROM EXCLUDED.provider
+                     OR lmsubs_subtitles.model IS DISTINCT FROM EXCLUDED.model
+                     OR lmsubs_subtitles.cue_count IS DISTINCT FROM EXCLUDED.cue_count
+                     OR lmsubs_subtitles.spoken_seconds IS DISTINCT FROM EXCLUDED.spoken_seconds
+                     OR lmsubs_subtitles.original_bytes IS DISTINCT FROM EXCLUDED.original_bytes
+                     OR lmsubs_subtitles.extracted_bytes IS DISTINCT FROM EXCLUDED.extracted_bytes
+                     OR lmsubs_subtitles.latency_ms IS DISTINCT FROM EXCLUDED.latency_ms
+                     OR lmsubs_subtitles.failover_used IS DISTINCT FROM EXCLUDED.failover_used
+                     OR lmsubs_subtitles.cues_json IS DISTINCT FROM EXCLUDED.cues_json
                    THEN NOW()
                    ELSE lmsubs_subtitles.updated_at
                  END`,
