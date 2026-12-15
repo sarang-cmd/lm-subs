@@ -1375,7 +1375,10 @@
     user: null,
     keyHints: {},
     subtitleCount: 0,
-    lastSyncedAt: null
+    lastSyncedAt: null,
+    pullEtag: "",
+    notificationsEtag: "",
+    pushState: null
   });
 
   // src/content/debug-drawer.js
