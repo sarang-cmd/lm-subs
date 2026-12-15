@@ -1442,33 +1442,60 @@ export function createRuntimeDispatcher({
       silentNotification: true,
     });
 
-    // Pull unread cloud notifications and fire automatic desktop alerts for new items
+    // Pull unread cloud notifications with a conditional request; 304 skips
+    // the payload and any local merge.
     try {
-      const notifRes = await callSyncApi(profile.serverUrl, "/api/notifications", {
-        method: "GET",
-        token,
-        timeoutMs: 8000,
-      });
-      if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
-        const existingLocal = await getNotifications(storageArea);
-        const existingIds = new Set(existingLocal.map((n) => n.id));
-        for (const item of [...notifRes.notifications].reverse()) {
-          const cloudKey = `cloud_${item.id}`;
-          if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
-          await appendNotification(
-            {
-              id: cloudKey,
-              kind: item.kind || "info",
-              title: item.title || "LM Subs",
-              body: item.body || "",
-              cacheKey: item.cacheKey || null,
-              read: true,
-              createdAt: item.createdAt,
-            },
+      const activeProfile = syncRes?.profile || profile;
+      const notifHeaders = {};
+      if (activeProfile.notificationsEtag) {
+        notifHeaders["If-None-Match"] = activeProfile.notificationsEtag;
+      }
+      const notifRes = await callSyncApi(
+        activeProfile.serverUrl,
+        "/api/notifications",
+        {
+          method: "GET",
+          token,
+          headers: notifHeaders,
+          timeoutMs: 8000,
+        }
+      );
+      if (notifRes.notModified) {
+        if (
+          notifRes._etag &&
+          notifRes._etag !== activeProfile.notificationsEtag
+        ) {
+          await saveCloudSyncProfile(
+            { notificationsEtag: notifRes._etag },
             storageArea
           );
         }
-        await syncToolbarBadge();
+      } else {
+        if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
+          const existingLocal = await getNotifications(storageArea);
+          const existingIds = new Set(existingLocal.map((n) => n.id));
+          for (const item of [...notifRes.notifications].reverse()) {
+            const cloudKey = `cloud_${item.id}`;
+            if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
+            await appendNotification(
+              {
+                id: cloudKey,
+                kind: item.kind || "info",
+                title: item.title || "LM Subs",
+                body: item.body || "",
+                cacheKey: item.cacheKey || null,
+                read: true,
+                createdAt: item.createdAt,
+              },
+              storageArea
+            );
+          }
+          await syncToolbarBadge();
+        }
+        await saveCloudSyncProfile(
+          { notificationsEtag: notifRes._etag || "" },
+          storageArea
+        );
       }
     } catch {
       // Ignore transient offline errors during background polling
