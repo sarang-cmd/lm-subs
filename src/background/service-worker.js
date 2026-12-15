@@ -255,7 +255,7 @@ export function planCloudSyncPush({
   const apiKeysHash = hashSyncPayload(localKeys || {});
 
   const subtitleEntries = (Array.isArray(localSubtitles) ? localSubtitles : [])
-    .slice(0, 35)
+    .slice(0, 60)
     .filter(
       (sub) =>
         sub?.cacheKey && Array.isArray(sub.cues) && sub.cues.length > 0
@@ -352,6 +352,7 @@ export function refreshCloudSyncPushState(
     localSettings = {},
     localKeys = {},
     localSubtitles = [],
+    pulledSubtitles = [],
   } = {}
 ) {
   const base = normalizeCloudSyncPushState(prevState) || {
@@ -363,22 +364,42 @@ export function refreshCloudSyncPushState(
     pendingDeletedProviders: [],
     pendingDeletedCacheKeys: [],
   };
-  const subtitleHashes = { ...(base.subtitleHashes || {}) };
-  for (const sub of (Array.isArray(localSubtitles) ? localSubtitles : [])) {
-    if (!sub?.cacheKey || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
-    const payload = compactSubtitleForSync(sub);
-    subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+  const pulledKeys = new Set(
+    (Array.isArray(pulledSubtitles) ? pulledSubtitles : [])
+      .map((sub) => sub?.cacheKey)
+      .filter((key) => typeof key === "string" && key)
+  );
+  const transcriptSyncOn = syncPrefs?.syncTranscripts !== false;
+  let subtitleHashes = {};
+  if (transcriptSyncOn) {
+    subtitleHashes = { ...(base.subtitleHashes || {}) };
+    const localByKey = new Map(
+      (Array.isArray(localSubtitles) ? localSubtitles : [])
+        .filter((sub) => sub?.cacheKey)
+        .map((sub) => [sub.cacheKey, sub])
+    );
+    // Only rows the server just returned are known to be synced. Local rows
+    // that are absent from the pull keep their previous baseline so a local
+    // edit or a re-enabled sync still uploads them.
+    for (const key of pulledKeys) {
+      const sub = localByKey.get(key);
+      if (!sub || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
+      const payload = compactSubtitleForSync(sub);
+      subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+    }
   }
   return {
     initialized: true,
     prefsHash: hashSyncPayload(syncPrefs || {}),
+    // A category disabled on the server clears its baseline so enabling it
+    // later uploads local data instead of assuming a rejected push landed.
     settingsHash:
       syncPrefs?.syncSettings === false
-        ? base.settingsHash
+        ? ""
         : hashSyncPayload(localSettings || {}),
     apiKeysHash:
       syncPrefs?.syncApiKeys === false
-        ? base.apiKeysHash
+        ? ""
         : hashSyncPayload(localKeys || {}),
     subtitleHashes,
     pendingDeletedProviders: base.pendingDeletedProviders || [],
@@ -1010,7 +1031,18 @@ export function createRuntimeDispatcher({
     }
   }
 
-  async function runBidirectionalCloudSync({
+  // Serialize sync runs inside this worker so overlapping alarm, popup and
+  // auto-save syncs cannot overwrite each other's pushState or pending deletes.
+  let cloudSyncTail = Promise.resolve();
+  function runBidirectionalCloudSync(options = {}) {
+    const run = cloudSyncTail
+      .catch(() => {})
+      .then(() => runBidirectionalCloudSyncInternal(options));
+    cloudSyncTail = run;
+    return run;
+  }
+
+  async function runBidirectionalCloudSyncInternal({
     deletedProviders = [],
     deletedCacheKeys = [],
     pushOnly = false,
@@ -1213,6 +1245,7 @@ export function createRuntimeDispatcher({
         localSettings: mergedSettings,
         localKeys: mergedKeys,
         localSubtitles: mergedSubtitles,
+        pulledSubtitles: Array.isArray(pullRes.subtitles) ? pullRes.subtitles : [],
       });
     }
     const updatedProfile = await saveCloudSyncProfile(
