@@ -16,7 +16,14 @@ import {
   writeLocalAvatarChoice,
 } from "../lib/avatars.js";
 import { trackDownload } from "../lib/downloads.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 import { listProviderSpecs } from "../lib/providers/registry.js";
+import {
+  clearWebNotificationsCache,
+  clearWebSyncCache,
+  loadWebSyncCache,
+  saveWebSyncCache,
+} from "../lib/web-sync-cache.js";
 import { AuthDialog } from "./AuthDialog.jsx";
 import { BrandMark } from "./BrandMark.jsx";
 export { BrandMark };
@@ -128,9 +135,12 @@ function useGithubStars() {
   const [stars, setStars] = useState(null);
   useEffect(() => {
     let cancelled = false;
-    fetch(GITHUB_API_URL, {
-      headers: { Accept: "application/vnd.github+json" },
-    })
+    fetchWithTimeout(
+      fetch,
+      GITHUB_API_URL,
+      { headers: { Accept: "application/vnd.github+json" } },
+      10000
+    )
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data && typeof data.stargazers_count === "number") {
@@ -302,38 +312,78 @@ export function App() {
     }
   }, []);
 
+  const cloudRequestSeqRef = useRef(0);
   const refreshCloud = useCallback(
-    async (activeToken = token) => {
+    async (activeToken = token, { force = false } = {}) => {
+      const requestId = ++cloudRequestSeqRef.current;
       if (!activeToken) {
+        clearWebSyncCache();
         setUser(null);
         setCloudState(null);
+        setLoadingCloud(false);
         return;
       }
       setLoadingCloud(true);
       try {
-        const res = await fetch("/api/sync/pull?includeSecrets=0", {
-          headers: { Authorization: `Bearer ${activeToken}` },
-        });
-        const data = await res.json();
-        if (!res.ok || !data?.ok) {
-          if (res.status === 401) {
-            try {
-              window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-            } catch {
-              // Ignore
+        const cached = force ? null : loadWebSyncCache();
+        const headers = { Authorization: `Bearer ${activeToken}` };
+        if (cached?.etag) headers["If-None-Match"] = cached.etag;
+        const res = await fetchWithTimeout(
+          fetch,
+          "/api/sync/pull?includeSecrets=0",
+          { headers, cache: "no-store" },
+          15000
+        );
+        if (requestId !== cloudRequestSeqRef.current) return;
+        if (res.status === 304) {
+          if (cached?.data) {
+            setUser(cached.data.user || null);
+            setCloudState(cached.data);
+            const nextEtag = res.headers.get("etag") || cached.etag;
+            if (nextEtag && nextEtag !== cached.etag) {
+              saveWebSyncCache({
+                etag: nextEtag,
+                data: cached.data,
+                userId: cached.userId,
+              });
             }
-            setToken("");
-            setUser(null);
-            setCloudState(null);
           }
           return;
+        }
+        const data = await res.json().catch(() => null);
+        if (requestId !== cloudRequestSeqRef.current) return;
+        if (res.status === 401) {
+          clearWebSyncCache();
+          clearWebNotificationsCache();
+          try {
+            window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+          } catch {
+            // Ignore
+          }
+          setToken("");
+          setUser(null);
+          setCloudState(null);
+          return;
+        }
+        if (!res.ok || !data?.ok) return;
+        const etag = res.headers.get("etag") || "";
+        if (etag) {
+          saveWebSyncCache({
+            etag,
+            data,
+            userId: data.user?.id || cached?.userId || "",
+          });
+        } else {
+          clearWebSyncCache();
         }
         setUser(data.user);
         setCloudState(data);
       } catch {
         // Keep existing state on transient offline error
       } finally {
-        setLoadingCloud(false);
+        if (requestId === cloudRequestSeqRef.current) {
+          setLoadingCloud(false);
+        }
       }
     },
     [token]
@@ -372,21 +422,26 @@ export function App() {
       if (!token) return;
       setAvatarSyncing(true);
       try {
-        await fetch("/api/sync/push", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            settings: {
-              ...(cloudState?.settings || {}),
-              avatarId: next.id,
-              avatarAt: next.at,
+        await fetchWithTimeout(
+          fetch,
+          "/api/sync/push",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
             },
-          }),
-        });
-        await refreshCloud(token);
+            body: JSON.stringify({
+              settings: {
+                ...(cloudState?.settings || {}),
+                avatarId: next.id,
+                avatarAt: next.at,
+              },
+            }),
+          },
+          12000
+        );
+        await refreshCloud(token, { force: true });
       } catch {
         // The local pick still applies; it syncs on the next successful pull.
       } finally {
@@ -399,6 +454,11 @@ export function App() {
   useEffect(() => {
     if (token) {
       refreshCloud(token);
+    } else {
+      cloudRequestSeqRef.current += 1;
+      setUser(null);
+      setCloudState(null);
+      setLoadingCloud(false);
     }
   }, [token, refreshCloud]);
 
@@ -408,19 +468,37 @@ export function App() {
     } catch {
       // Ignore
     }
+    const cached = loadWebSyncCache();
+    if (
+      cached &&
+      newUser?.id &&
+      cached.userId &&
+      cached.userId !== newUser.id
+    ) {
+      clearWebSyncCache();
+      clearWebNotificationsCache();
+    }
     setToken(newToken);
     setUser(newUser);
     refreshCloud(newToken);
   }
 
   async function handleSignOut() {
+    cloudRequestSeqRef.current += 1;
     clearLocalAvatarChoice();
     if (token) {
-      await fetch("/api/auth/signout", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
+      await fetchWithTimeout(
+        fetch,
+        "/api/auth/signout",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        8000
+      ).catch(() => {});
     }
+    clearWebSyncCache();
+    clearWebNotificationsCache();
     try {
       window.localStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch {
@@ -450,18 +528,23 @@ export function App() {
       prev ? { ...prev, syncPreferences: nextPrefs } : prev
     );
 
-    await fetch("/api/sync/preferences", {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    await fetchWithTimeout(
+      fetch,
+      "/api/sync/preferences",
+      {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          syncPreferences: nextPrefs,
+          purgeDisabled,
+        }),
       },
-      body: JSON.stringify({
-        syncPreferences: nextPrefs,
-        purgeDisabled,
-      }),
-    });
-    await refreshCloud(token);
+      12000
+    );
+    await refreshCloud(token, { force: true });
   }
 
   const visibleProviders = useMemo(() => {
@@ -587,6 +670,7 @@ export function App() {
           <div className="nav-actions">
             <NotificationCenter
               token={token}
+              userId={user?.id || ""}
               localNotifications={localNotifications}
               onClearLocalNotifications={() => setLocalNotifications([])}
               onMarkLocalNotificationsRead={() =>
@@ -1064,7 +1148,7 @@ export function App() {
             onPushNotification={pushLocalNotification}
             onAuthenticated={handleAuthenticated}
             onSignOut={handleSignOut}
-            onRefreshCloud={() => refreshCloud(token)}
+            onRefreshCloud={() => refreshCloud(token, { force: true })}
             onUpdateSyncPreferences={handleUpdateSyncPreferences}
             onNavigate={navigate}
           />
