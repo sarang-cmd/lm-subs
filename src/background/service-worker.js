@@ -3590,13 +3590,15 @@ export function installBackgroundAutomation(
 
   const scheduleAlarms = () => {
     try {
+      // Startup and install run an update check directly. The alarm then only
+      // repeats every five days. Sync stays on a 30 minute safety-net cadence.
       alarmsApi?.create?.(ALARM_NAMES.UPDATE_CHECK, {
-        delayInMinutes: 1,
-        periodInMinutes: 15,
+        delayInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
+        periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
       });
       alarmsApi?.create?.(ALARM_NAMES.CLOUD_SYNC, {
         delayInMinutes: 1,
-        periodInMinutes: 5,
+        periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES,
       });
     } catch {
       // Ignore unsupported alarm environments
