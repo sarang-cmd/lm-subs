@@ -13,6 +13,7 @@ import {
   hashSyncPayload,
   installBackgroundAutomation,
   planCloudSyncPush,
+  refreshCloudSyncPushState,
   resolveReleaseZipUrl,
 } from "../src/background/service-worker.js";
 import { ALARM_NAMES, RUNTIME_MESSAGE } from "../src/config/selectors.js";
@@ -181,6 +182,22 @@ test("Sync pull ETag is per-user, changes with data, includeSecrets and preserve
     assert.match(first.headers.get("vary"), /Authorization/);
     assert.notEqual(first.headers.get("vary"), "*");
 
+    const preflight = await app.request("http://localhost/api/sync/pull", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://lm-subs.vercel.app",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization,if-none-match",
+      },
+    });
+    assert.ok(preflight.status === 204 || preflight.status === 200);
+    assert.equal(
+      preflight.headers.get("access-control-allow-origin"),
+      "https://lm-subs.vercel.app"
+    );
+    assert.match(preflight.headers.get("access-control-allow-headers") || "", /If-None-Match/i);
+    assert.match(preflight.headers.get("access-control-expose-headers") || "", /ETag/i);
+
     const notModified = await app.request("http://localhost/api/sync/pull?includeSecrets=0", {
       headers: authHeaders(alice, { "If-None-Match": aliceEtag }),
     });
@@ -320,6 +337,22 @@ test("Sync pull ETag is per-user, changes with data, includeSecrets and preserve
     assert.equal(afterEdit.status, 200);
     const afterEditJson = await afterEdit.json();
     assert.equal(afterEditJson.subtitles[0].latencyMs, 0);
+    const afterEditEtag = afterEdit.headers.get("etag");
+
+    // Deleting a transcript changes the ETag and invalidates the old tag
+    const deleteRes = await app.request("http://localhost/api/sync/push", {
+      method: "POST",
+      headers: authHeaders(alice, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ deletedCacheKeys: ["artifact:zero-row"] }),
+    });
+    assert.equal(deleteRes.status, 200);
+    const afterDelete = await app.request("http://localhost/api/sync/pull?includeSecrets=0", {
+      headers: authHeaders(alice, { "If-None-Match": afterEditEtag }),
+    });
+    assert.equal(afterDelete.status, 200);
+    assert.notEqual(afterDelete.headers.get("etag"), afterEditEtag);
+    const afterDeleteJson = await afterDelete.json();
+    assert.equal(afterDeleteJson.subtitles.length, 0);
 
     // Version fallback is publicly cacheable
     const versionRes = await app.request("http://localhost/api/version");
@@ -459,10 +492,17 @@ test("Extension pull is conditional, 304 skips merge and unchanged ticks skip pu
     assert.ok(initialPushRequests[0].bodyText.includes("Opening cue."));
 
     // Unchanged tick: no push at all, pull sends the stored ETag and gets 304
+    const cacheBeforeIdle = await getSubtitleCacheList(store);
     requests.length = 0;
     const idleRes = await invokeDispatcher(dispatcher, { type: RUNTIME_MESSAGE.SYNC_NOW });
     assert.equal(idleRes.ok, true);
     assert.equal(idleRes.notModified, true);
+    assert.deepEqual(idleRes.mergeResult, { addedEntries: [], updatedEntries: [] });
+    assert.deepEqual(
+      await getSubtitleCacheList(store),
+      cacheBeforeIdle,
+      "a 304 reply leaves the cached vault untouched"
+    );
     const idlePush = requests.filter(
       (r) => r.method === "POST" && r.path === "/api/sync/push"
     );
@@ -620,6 +660,29 @@ test("Extension pull is conditional, 304 skips merge and unchanged ticks skip pu
     assert.equal(getHeader(notifReq.headers, "If-None-Match"), afterTick1.notificationsEtag);
     assert.equal(notifReq.status, 304);
 
+    // Signing into a different account does not reuse the old account ETags
+    const oldProfile = await getCloudSyncProfile(store);
+    await signup(app, "fast-sync-b@lmsubs.dev");
+    requests.length = 0;
+    const switchRes = await invokeDispatcher(dispatcher, {
+      type: RUNTIME_MESSAGE.SYNC_SIGNIN,
+      serverUrl: "https://sync.test",
+      email: "fast-sync-b@lmsubs.dev",
+      password: "correct-horse-battery",
+    });
+    assert.equal(switchRes.ok, true);
+    const switchedProfile = await getCloudSyncProfile(store);
+    assert.equal(switchedProfile.user.email, "fast-sync-b@lmsubs.dev");
+    assert.notEqual(switchedProfile.pullEtag, oldProfile.pullEtag);
+    assert.equal(switchedProfile.notificationsEtag, "");
+    assert.ok(switchedProfile.pushState?.initialized);
+    assert.ok(
+      requests.every(
+        (r) => getHeader(r.headers, "If-None-Match") !== oldProfile.pullEtag
+      ),
+      "the old account ETag is never sent after an account switch"
+    );
+
     // Sign-out clears ETags, push state and sync time
     const signoutRes = await invokeDispatcher(dispatcher, { type: RUNTIME_MESSAGE.SYNC_SIGNOUT });
     assert.equal(signoutRes.ok, true);
@@ -692,6 +755,23 @@ test("Push planner skips unchanged data and hashes changes deterministically", (
   assert.equal(changed.body.settings, undefined);
   assert.equal(changed.body.apiKeys, undefined);
 
+  // More than the old 35-row cap is included in one push (server accepts 60)
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    cacheKey: `artifact:many-${i}`,
+    title: `Many ${i}`,
+    language: "en",
+    provider: "groq",
+    cues: [{ startSec: 0, endSec: 1, text: `Cue ${i}` }],
+  }));
+  const manyPush = planCloudSyncPush({
+    profile: { pushState: null },
+    syncPrefs,
+    localSettings: settings,
+    localKeys: keys,
+    localSubtitles: many,
+  });
+  assert.equal(manyPush.body.subtitles.length, 40);
+
   assert.equal(hashSyncPayload({ b: 1, a: 2 }), hashSyncPayload({ a: 2, b: 1 }));
   assert.notEqual(hashSyncPayload({ a: 1 }), hashSyncPayload({ a: 2 }));
 
@@ -703,6 +783,84 @@ test("Push planner skips unchanged data and hashes changes deterministically", (
   assert.deepEqual(normal.subtitleHashes, { a: "h1" });
   assert.deepEqual(normal.pendingDeletedCacheKeys, ["k1"]);
   assert.equal(normalizeCloudSyncPushState(null), null);
+});
+
+test("Refresh baseline only marks pulled rows synced and re-uploads after disabled categories", () => {
+  const localSubtitles = [
+    {
+      cacheKey: "artifact:remote",
+      title: "Remote",
+      language: "en",
+      provider: "groq",
+      cues: [{ startSec: 0, endSec: 1, text: "Remote cue." }],
+    },
+    {
+      cacheKey: "artifact:local-only",
+      title: "Local only",
+      language: "en",
+      provider: "groq",
+      cues: [{ startSec: 0, endSec: 1, text: "Local cue." }],
+    },
+    {
+      cacheKey: "artifact:new-local",
+      title: "New local",
+      language: "en",
+      provider: "groq",
+      cues: [{ startSec: 0, endSec: 1, text: "New local cue." }],
+    },
+  ];
+  const base = {
+    initialized: true,
+    prefsHash: "old-prefs",
+    settingsHash: "old-settings",
+    apiKeysHash: "old-keys",
+    subtitleHashes: { "artifact:local-only": "local-old-hash", "artifact:missing": "old-hash" },
+    pendingDeletedProviders: [],
+    pendingDeletedCacheKeys: [],
+  };
+  const allOn = { syncApiKeys: true, syncTranscripts: true, syncSettings: true };
+  const refreshed = refreshCloudSyncPushState(base, {
+    syncPrefs: allOn,
+    localSettings: { fontSize: "large" },
+    localKeys: { groq: "gsk_x" },
+    localSubtitles,
+    pulledSubtitles: [{ cacheKey: "artifact:remote" }],
+  });
+  assert.ok(refreshed.subtitleHashes["artifact:remote"]);
+  assert.notEqual(refreshed.subtitleHashes["artifact:remote"], "old-hash");
+  assert.equal(
+    refreshed.subtitleHashes["artifact:local-only"],
+    "local-old-hash",
+    "local-only rows are not marked synced by a pull"
+  );
+  assert.equal(
+    refreshed.subtitleHashes["artifact:new-local"],
+    undefined,
+    "a new local row gets no baseline until pushed"
+  );
+
+  const disabled = refreshCloudSyncPushState(base, {
+    syncPrefs: { syncApiKeys: false, syncTranscripts: false, syncSettings: false },
+    localSettings: { fontSize: "large" },
+    localKeys: { groq: "gsk_x" },
+    localSubtitles,
+    pulledSubtitles: [{ cacheKey: "artifact:remote" }],
+  });
+  assert.deepEqual(disabled.subtitleHashes, {});
+  assert.equal(disabled.settingsHash, "");
+  assert.equal(disabled.apiKeysHash, "");
+
+  const retryPlan = planCloudSyncPush({
+    profile: { pushState: disabled },
+    syncPrefs: allOn,
+    localSettings: { fontSize: "large" },
+    localKeys: { groq: "gsk_x" },
+    localSubtitles,
+  });
+  assert.equal(retryPlan.shouldPush, true);
+  assert.ok(retryPlan.body.settings);
+  assert.ok(retryPlan.body.apiKeys);
+  assert.equal(retryPlan.body.subtitles.length, 3);
 });
 
 test("Cloud sync profile adds ETag and push-state defaults for existing users", async () => {
@@ -824,6 +982,51 @@ test("Alarm intervals and startup or install re-create alarms and run checks", a
 
   const manifest = JSON.parse(fs.readFileSync(path.resolve("extension/manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "notifications", "alarms", "activeTab"]);
+});
+
+test("Worker boot keeps valid alarms and replaces missing or stale-cadence alarms", async () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const createMocks = (getImpl, created) => ({
+    alarmsApi: {
+      create: (name, opts) => created.push({ name, opts }),
+      get: getImpl,
+      onAlarm: { addListener: () => {} },
+    },
+    runtimeApi: {
+      onStartup: { addListener: () => {} },
+      onInstalled: { addListener: () => {} },
+      onUpdateAvailable: { addListener: () => {} },
+    },
+    notificationsApi: { onClicked: { addListener: () => {} } },
+    storageArea: createMemoryStorage(),
+  });
+
+  const valid = {
+    [ALARM_NAMES.UPDATE_CHECK]: { periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES },
+    [ALARM_NAMES.CLOUD_SYNC]: { periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES },
+  };
+  const createdValid = [];
+  installBackgroundAutomation(
+    () => {},
+    createMocks(async (name) => valid[name], createdValid)
+  );
+  await settle();
+  assert.equal(createdValid.length, 0, "a worker wake must not reset healthy alarms");
+
+  const stale = {
+    [ALARM_NAMES.UPDATE_CHECK]: { periodInMinutes: 15 },
+    [ALARM_NAMES.CLOUD_SYNC]: undefined,
+  };
+  const createdStale = [];
+  installBackgroundAutomation(
+    () => {},
+    createMocks(async (name) => stale[name], createdStale)
+  );
+  await settle();
+  const replacedUpdate = createdStale.find((a) => a.name === ALARM_NAMES.UPDATE_CHECK);
+  const createdSync = createdStale.find((a) => a.name === ALARM_NAMES.CLOUD_SYNC);
+  assert.equal(replacedUpdate?.opts.periodInMinutes, UPDATE_CHECK_PERIOD_MINUTES);
+  assert.equal(createdSync?.opts.periodInMinutes, CLOUD_SYNC_PERIOD_MINUTES);
 });
 
 test("Update metadata comes from GitHub first with a Vercel fallback and safe offline retry", async () => {
@@ -978,6 +1181,18 @@ test("fetchWithTimeout rejects stalled requests with ETIMEDOUT", async () => {
     () => fetchWithTimeout(hangingFetch, "https://example.test/", {}, 20),
     (err) => err.code === "ETIMEDOUT"
   );
+  const stalledBodyFetch = async () =>
+    new Response(
+      new ReadableStream({
+        start() {},
+      }),
+      { status: 200 }
+    );
+  await assert.rejects(
+    () => fetchWithTimeout(stalledBodyFetch, "https://example.test/", {}, 20),
+    (err) => err.code === "ETIMEDOUT",
+    "a stalled response body must also hit the deadline"
+  );
   const ok = await fetchWithTimeout(
     async () => new Response("ok", { status: 200 }),
     "https://example.test/",
@@ -1007,6 +1222,22 @@ test("Web sync cache helpers pair ETag with payload, scope users and clear on de
   assert.equal(loadWebSyncCache(storage, "usr_a")?.userId, "usr_a");
   assert.equal(loadWebSyncCache(storage, "usr_b"), null, "cache does not leak across accounts");
   assert.equal(saveWebSyncCache(storage, { etag: "", data: payload }), false);
+  assert.equal(
+    saveWebSyncCache(storage, { etag: 'W/"x"', data: { user: { id: "" } } }),
+    false,
+    "sync cache requires an account id"
+  );
+  assert.equal(
+    saveWebNotificationsCache(storage, { etag: 'W/"x"', notifications: [], userId: "" }),
+    false,
+    "notification cache requires an account id"
+  );
+  storage.map.set(
+    WEB_NOTIFICATIONS_CACHE_KEY,
+    JSON.stringify({ etag: 'W/"legacy"', notifications: [], userId: "" })
+  );
+  assert.equal(loadWebNotificationsCache(storage, "usr_a"), null);
+  clearWebNotificationsCache(storage);
   clearWebSyncCache(storage);
   assert.equal(loadWebSyncCache(storage), null);
 
@@ -1077,7 +1308,7 @@ test("Web app sends stored ETags, handles 304, clears cache on account changes a
   assert.ok(appSrc.includes('headers["If-None-Match"] = cached.etag'));
   assert.ok(appSrc.includes("res.status === 304"));
   assert.ok(appSrc.includes('force ? null : loadWebSyncCache()'));
-  assert.ok(appSrc.includes("cached.userId &&"));
+  assert.ok(appSrc.includes("cached.userId !== newUser.id"));
   assert.ok(appSrc.includes("clearWebSyncCache();"));
   assert.ok(appSrc.includes("clearWebNotificationsCache();"));
   assert.ok(appSrc.includes("force: true"));
@@ -1109,6 +1340,8 @@ test("Manual Sync now buttons exist and release docs match the implementation", 
   assert.ok(webStoreGuide.includes("every 5 days"));
   assert.ok(/auto-update/i.test(webStoreGuide));
   assert.ok(webStoreGuide.includes("never downloads or executes remote JavaScript"));
+  assert.ok(webStoreGuide.includes("SHA-256 verified"));
+  assert.ok(!webStoreGuide.includes("signed release ZIP"));
   assert.ok(readme.includes("every 5 days"));
   assert.ok(readme.includes("docs/releases/latest.json"));
   assert.ok(deployGuide.includes("runtime.onStartup"));
