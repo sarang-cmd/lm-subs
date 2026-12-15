@@ -83,6 +83,7 @@ import {
   MAX_DEBUG_LOGS,
   mergeCloudSubtitlesIntoCache,
   mergeSecretApiKeysFromCloud,
+  normalizeCloudSyncPushState,
   normalizeSyncServerUrl,
   recordNotebookLmTelemetry,
   sanitizeDebugMessage,
@@ -335,6 +336,53 @@ export function planCloudSyncPush({
     firstSync,
     changedSubtitleCount: changedSubtitles.length,
     nextPushState,
+  };
+}
+
+/**
+ * Updates the local push baseline with the merged vault after a full pull.
+ * Remote-added settings, keys and transcripts then count as already synced,
+ * so the next local edit does not re-upload them. Local-only transcripts keep
+ * their previous hash and are not pushed unless they change locally.
+ */
+export function refreshCloudSyncPushState(
+  prevState,
+  {
+    syncPrefs = {},
+    localSettings = {},
+    localKeys = {},
+    localSubtitles = [],
+  } = {}
+) {
+  const base = normalizeCloudSyncPushState(prevState) || {
+    initialized: false,
+    prefsHash: "",
+    settingsHash: "",
+    apiKeysHash: "",
+    subtitleHashes: {},
+    pendingDeletedProviders: [],
+    pendingDeletedCacheKeys: [],
+  };
+  const subtitleHashes = { ...(base.subtitleHashes || {}) };
+  for (const sub of (Array.isArray(localSubtitles) ? localSubtitles : [])) {
+    if (!sub?.cacheKey || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
+    const payload = compactSubtitleForSync(sub);
+    subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+  }
+  return {
+    initialized: true,
+    prefsHash: hashSyncPayload(syncPrefs || {}),
+    settingsHash:
+      syncPrefs?.syncSettings === false
+        ? base.settingsHash
+        : hashSyncPayload(localSettings || {}),
+    apiKeysHash:
+      syncPrefs?.syncApiKeys === false
+        ? base.apiKeysHash
+        : hashSyncPayload(localKeys || {}),
+    subtitleHashes,
+    pendingDeletedProviders: base.pendingDeletedProviders || [],
+    pendingDeletedCacheKeys: base.pendingDeletedCacheKeys || [],
   };
 }
 
@@ -1150,6 +1198,23 @@ export function createRuntimeDispatcher({
         pullRes.user?.id &&
         profile.user.id !== pullRes.user.id
     );
+    let nextPushState = null;
+    if (!accountChanged) {
+      const [mergedSettings, mergedKeys, mergedSubtitles] = await Promise.all([
+        getSettings(storageArea),
+        getSecretApiKeysMap(storageArea),
+        getSubtitleCacheList(storageArea),
+      ]);
+      const previousPushState = pushRes
+        ? pushPlan.nextPushState
+        : profile.pushState;
+      nextPushState = refreshCloudSyncPushState(previousPushState, {
+        syncPrefs: mergedPrefs,
+        localSettings: mergedSettings,
+        localKeys: mergedKeys,
+        localSubtitles: mergedSubtitles,
+      });
+    }
     const updatedProfile = await saveCloudSyncProfile(
       {
         serverUrl: activeServerUrl,
@@ -1162,11 +1227,7 @@ export function createRuntimeDispatcher({
           : 0,
         lastSyncedAt: pullRes.syncedAt || new Date().toISOString(),
         pullEtag: pullRes._etag || "",
-        ...(accountChanged
-          ? { pushState: null }
-          : pushRes
-            ? { pushState: pushPlan.nextPushState }
-            : {}),
+        pushState: nextPushState,
       },
       storageArea
     );
