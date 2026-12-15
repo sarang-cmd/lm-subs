@@ -1703,6 +1703,28 @@ export function createSyncApp({
       return c.json({ ok: false, error: "Unauthorized" }, 401);
     }
 
+    const fingerprintRes = await db.query(
+      `SELECT COUNT(*)::int AS total_count,
+              COUNT(*) FILTER (WHERE is_read = FALSE)::int AS unread_count,
+              COALESCE(EXTRACT(EPOCH FROM MAX(created_at)), 0)::text AS latest_created
+       FROM lmsubs_notifications
+       WHERE user_id = $1`,
+      [user.id]
+    );
+    const fingerprint = fingerprintRes.rows[0] || {};
+    const etag = buildWeakEtag("notifications", {
+      userId: user.id,
+      totalCount: Number(fingerprint.total_count) || 0,
+      unreadCount: Number(fingerprint.unread_count) || 0,
+      latestCreated: fingerprintText(fingerprint.latest_created),
+    });
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
+      });
+    }
+
     const res = await db.query(
       `SELECT id, kind, title, body, cache_key, is_read, created_at
        FROM lmsubs_notifications
@@ -1722,6 +1744,10 @@ export function createSyncApp({
       createdAt: r.created_at,
     }));
     const unreadCount = notifications.filter((n) => !n.read).length;
+
+    c.header("ETag", etag);
+    c.header("Cache-Control", PRIVATE_REVALIDATE_HEADERS["Cache-Control"]);
+    c.header("Vary", PRIVATE_REVALIDATE_HEADERS.Vary);
 
     return c.json({
       ok: true,
