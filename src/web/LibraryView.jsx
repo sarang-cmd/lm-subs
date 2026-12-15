@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Collapsible, Dialog, DropdownMenu } from "radix-ui";
 import { maskEmail } from "../lib/avatars.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 import { listProviderSpecs } from "../lib/providers/registry.js";
 import {
   buildAutoChapters,
@@ -66,10 +67,15 @@ export function LibraryView({
     }
     let cancelled = false;
     setMintingExtToken(true);
-    fetch("/api/auth/extension-token", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    fetchWithTimeout(
+      fetch,
+      "/api/auth/extension-token",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+      10000
+    )
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
         if (!cancelled && ok && d?.token) {
@@ -171,16 +177,21 @@ export function LibraryView({
     }
     setKeyBusy(true);
     try {
-      const res = await fetch("/api/sync/push", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/sync/push",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            apiKeys: { [selectedProvider]: trimmed },
+          }),
         },
-        body: JSON.stringify({
-          apiKeys: { [selectedProvider]: trimmed },
-        }),
-      });
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         setKeyError(data?.error || "Could not store encrypted key.");
@@ -199,14 +210,19 @@ export function LibraryView({
   async function handleRemoveKey(providerId) {
     setKeyBusy(true);
     try {
-      await fetch("/api/sync/push", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      await fetchWithTimeout(
+        fetch,
+        "/api/sync/push",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ deletedProviders: [providerId] }),
         },
-        body: JSON.stringify({ deletedProviders: [providerId] }),
-      });
+        12000
+      );
       await onRefreshCloud();
     } finally {
       setKeyBusy(false);
@@ -216,10 +232,15 @@ export function LibraryView({
   async function handleMintExtensionToken() {
     setMintingExtToken(true);
     try {
-      const res = await fetch("/api/auth/extension-token", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/auth/extension-token",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        10000
+      );
       const data = await res.json();
       if (res.ok && data?.token) {
         setExtTokenText(data.token);
@@ -268,27 +289,35 @@ export function LibraryView({
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 3000);
 
-    fetch("/api/stats/event", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    fetchWithTimeout(
+      fetch,
+      "/api/stats/event",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          eventType: "export",
+          cacheKey: sub.cacheKey,
+          provider: sub.provider,
+          language: sub.language,
+          format,
+          cueCount: sub.cues?.length || 0,
+        }),
       },
-      body: JSON.stringify({
-        eventType: "export",
-        cacheKey: sub.cacheKey,
-        provider: sub.provider,
-        language: sub.language,
-        format,
-        cueCount: sub.cues?.length || 0,
-      }),
-    }).catch(() => {});
+      5000
+    ).catch(() => {});
   }
 
   async function handleExportAllJson() {
-    const res = await fetch("/api/sync/export-all", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await fetchWithTimeout(
+      fetch,
+      "/api/sync/export-all",
+      { headers: { Authorization: `Bearer ${token}` } },
+      30000
+    );
     if (!res.ok) return;
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -303,16 +332,21 @@ export function LibraryView({
 
   async function handleConfirmDeleteTranscript() {
     if (!confirmDeleteTranscript) return;
-    await fetch("/api/sync/push", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    await fetchWithTimeout(
+      fetch,
+      "/api/sync/push",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          deletedCacheKeys: [confirmDeleteTranscript.cacheKey],
+        }),
       },
-      body: JSON.stringify({
-        deletedCacheKeys: [confirmDeleteTranscript.cacheKey],
-      }),
-    });
+      12000
+    );
     setConfirmDeleteTranscript(null);
     await onRefreshCloud();
   }
@@ -385,19 +419,24 @@ export function LibraryView({
 
     setSavingEdit(true);
     try {
-      const res = await fetch("/api/sync/subtitle", {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/sync/subtitle",
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            cacheKey: sub.cacheKey,
+            title: draftTitle,
+            language: sub.language || "en",
+            cues: parsedCues,
+          }),
         },
-        body: JSON.stringify({
-          cacheKey: sub.cacheKey,
-          title: draftTitle,
-          language: sub.language || "en",
-          cues: parsedCues,
-        }),
-      });
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         setEditError(data?.error || "Could not save edited cues.");
@@ -451,11 +490,12 @@ export function LibraryView({
             </button>
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm btn-primary"
               onClick={onRefreshCloud}
               disabled={loadingCloud}
+              aria-label="Sync your cloud library now"
             >
-              {loadingCloud ? "Refreshing…" : "Refresh"}
+              {loadingCloud ? "Syncing…" : "Sync now"}
             </button>
             <button
               type="button"
