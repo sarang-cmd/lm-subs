@@ -113,8 +113,8 @@ const MEDIA_HEADER_TIMEOUT_MS = 4500;
 
 const GITHUB_REPO_SLUG = "sarang-cmd/lm-subs";
 const GITHUB_RAW_MAIN_BASE = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/main`;
-const GITHUB_RAW_RELEASE_META_URL = `${GITHUB_RAW_MAIN_BASE}/docs/releases/latest.json`;
-const GITHUB_RAW_RELEASES_BASE = `${GITHUB_RAW_MAIN_BASE}/docs/releases`;
+const GITHUB_RAW_DOCS_BASE = `${GITHUB_RAW_MAIN_BASE}/docs`;
+const GITHUB_RAW_RELEASE_META_URL = `${GITHUB_RAW_DOCS_BASE}/releases/latest.json`;
 const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO_SLUG}/releases/latest`;
 
 // Cloud sync is a background safety net, not a realtime feed. Five days for
@@ -160,6 +160,36 @@ export function hashSyncPayload(value) {
     (h2 >>> 0).toString(16).padStart(8, "0") +
     (h1 >>> 0).toString(16).padStart(8, "0")
   );
+}
+
+export function resolveReleaseZipUrl(meta, serverBase, assetBase = "") {
+  const raw = String(meta?.zipUrl || "/releases/lm-subs-latest.zip");
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const suffix = raw.startsWith("/") ? raw : `/${raw}`;
+  if (assetBase) return `${assetBase.replace(/\/+$/, "")}${suffix}`;
+  return `${String(serverBase || HOSTED_CLOUD_URL).replace(/\/+$/, "")}${suffix}`;
+}
+
+export function buildReleaseZipCandidates(primaryUrl, serverBase) {
+  const candidates = [];
+  const add = (url) => {
+    if (url && !candidates.includes(url)) candidates.push(url);
+  };
+  add(primaryUrl);
+  let filename = "lm-subs-latest.zip";
+  try {
+    const parsed = new URL(primaryUrl);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const releaseIndex = parts.lastIndexOf("releases");
+    if (releaseIndex >= 0 && parts[releaseIndex + 1]) {
+      filename = parts[releaseIndex + 1];
+    }
+  } catch {
+    // Keep default filename
+  }
+  if (serverBase) add(`${serverBase.replace(/\/+$/, "")}/releases/${filename}`);
+  add(`${GITHUB_RAW_DOCS_BASE}/releases/${filename}`);
+  return candidates;
 }
 
 export function compactSubtitleForSync(sub) {
@@ -1182,7 +1212,12 @@ export function createRuntimeDispatcher({
       if (runtimeApi?.getURL) {
         const metaUrl = runtimeApi.getURL("build-meta.json");
         if (metaUrl && metaUrl.startsWith("chrome-extension://")) {
-          const res = await fetchImpl(metaUrl, { cache: "no-store" });
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            metaUrl,
+            { cache: "no-store" },
+            LOCAL_META_TIMEOUT_MS
+          );
           if (res?.ok) {
             const json = await res.json();
             if (typeof json?.buildId === "string") {
@@ -1197,25 +1232,110 @@ export function createRuntimeDispatcher({
     return { version: manifestVersion, buildId };
   }
 
+  function buildRemoteReleaseMeta(
+    json,
+    { serverBase, assetBase = "", source = "server" }
+  ) {
+    const version = String(json.version);
+    return {
+      version,
+      buildId: String(json.buildId || ""),
+      zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
+      zipSha256: String(json.zipSha256 || ""),
+      serverBase,
+      assetBase,
+      source,
+      notes: resolveReleaseNotes(version, json.notes || null),
+    };
+  }
+
+  async function fetchGitHubLatestReleaseMeta() {
+    try {
+      const apiRes = await fetchWithTimeout(
+        fetchImpl,
+        GITHUB_LATEST_RELEASE_API_URL,
+        {
+          cache: "no-store",
+          headers: { Accept: "application/vnd.github+json" },
+        },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!apiRes?.ok) return null;
+      const release = await apiRes.json().catch(() => null);
+      const tag = String(release?.tag_name || "").trim();
+      if (!tag) return null;
+      const encodedTag = encodeURIComponent(tag);
+      const tagDocsBase = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/${encodedTag}/docs`;
+      const metaRes = await fetchWithTimeout(
+        fetchImpl,
+        `${tagDocsBase}/releases/latest.json`,
+        { cache: "no-store" },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!metaRes?.ok) return null;
+      const meta = await metaRes.json().catch(() => null);
+      if (!meta?.version) return null;
+      return { meta, assetBase: tagDocsBase };
+    } catch {
+      return null;
+    }
+  }
+
   async function fetchRemoteReleaseMeta(serverBase) {
     const base = normalizeSyncServerUrl(serverBase || HOSTED_CLOUD_URL);
-    for (const candidate of [`${base}/releases/latest.json`, `${base}/api/version`]) {
+    const attempts = [
+      {
+        kind: "json",
+        url: GITHUB_RAW_RELEASE_META_URL,
+        assetBase: GITHUB_RAW_DOCS_BASE,
+        source: "github-raw",
+      },
+      { kind: "github-release", source: "github-release" },
+      {
+        kind: "json",
+        url: `${base}/releases/latest.json`,
+        assetBase: "",
+        source: "vercel-release",
+      },
+      {
+        kind: "json",
+        url: `${base}/api/version`,
+        assetBase: "",
+        source: "vercel-version",
+      },
+    ];
+    for (const attempt of attempts) {
       try {
-        const res = await fetchImpl(candidate, { cache: "no-store" });
+        if (attempt.kind === "github-release") {
+          const githubMeta = await fetchGitHubLatestReleaseMeta();
+          if (githubMeta) {
+            return buildRemoteReleaseMeta(githubMeta.meta, {
+              serverBase: base,
+              assetBase: githubMeta.assetBase,
+              source: attempt.source,
+            });
+          }
+          continue;
+        }
+        // GitHub raw and the GitHub API send CORS headers, so metadata works
+        // in the extension without host permissions or Vercel origin traffic.
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          attempt.url,
+          { cache: "no-store" },
+          RELEASE_META_TIMEOUT_MS
+        );
         if (!res?.ok) continue;
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
         if (json?.version) {
-          return {
-            version: String(json.version),
-            buildId: String(json.buildId || ""),
-            zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
-            zipSha256: String(json.zipSha256 || ""),
+          return buildRemoteReleaseMeta(json, {
             serverBase: base,
-            notes: resolveReleaseNotes(String(json.version), json.notes || null),
-          };
+            assetBase: attempt.assetBase,
+            source: attempt.source,
+          });
         }
       } catch {
-        // Try fallback endpoint
+        // Try next candidate
       }
     }
     throw new Error("Could not reach LM Subs release server.");
@@ -1245,9 +1365,35 @@ export function createRuntimeDispatcher({
       : `${base}${rawZipUrl.startsWith("/") ? "" : "/"}${rawZipUrl}`;
     const expectedSha = zipSha256 || prevStatus.zipSha256 || "";
 
-    const res = await fetchImpl(resolvedZipUrl, { cache: "no-store" });
-    if (!res?.ok) {
-      throw new Error(`Failed to download update package (HTTP ${res?.status || 0}).`);
+    let res = null;
+    let lastZipError = null;
+    for (const candidateUrl of buildReleaseZipCandidates(
+      resolvedZipUrl,
+      base
+    )) {
+      try {
+        const attempt = await fetchWithTimeout(
+          fetchImpl,
+          candidateUrl,
+          { cache: "no-store" },
+          RELEASE_ZIP_TIMEOUT_MS
+        );
+        if (attempt?.ok) {
+          res = attempt;
+          break;
+        }
+        lastZipError = new Error(
+          `Failed to download update package (HTTP ${attempt?.status || 0}).`
+        );
+      } catch (err) {
+        lastZipError = err;
+      }
+    }
+    if (!res) {
+      throw (
+        lastZipError ||
+        new Error("Failed to download update package (HTTP 0).")
+      );
     }
     const zipBytes = new Uint8Array(await res.arrayBuffer());
     const applied = await applyUpdateToDirectoryHandle(dirHandle, zipBytes, {
@@ -1320,11 +1466,11 @@ export function createRuntimeDispatcher({
       remoteBuildId: remote.buildId,
     });
 
-    const resolvedZipUrl = /^https?:\/\//i.test(remote.zipUrl)
-      ? remote.zipUrl
-      : `${remote.serverBase}${remote.zipUrl.startsWith("/") ? "" : "/"}${
-          remote.zipUrl
-        }`;
+    const resolvedZipUrl = resolveReleaseZipUrl(
+      remote,
+      remote.serverBase,
+      remote.assetBase
+    );
 
     if (!newer) {
       const upToDate = await saveUpdateStatus(
