@@ -3649,20 +3649,40 @@ export function installBackgroundAutomation(
       dispatcher(msg, {}, (res) => resolve(res));
     });
 
-  const scheduleAlarms = () => {
-    try {
-      // Startup and install run an update check directly. The alarm then only
-      // repeats every five days. Sync stays on a 30 minute safety-net cadence.
-      alarmsApi?.create?.(ALARM_NAMES.UPDATE_CHECK, {
+  const alarmSpecs = [
+    [
+      ALARM_NAMES.UPDATE_CHECK,
+      {
         delayInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
         periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
-      });
-      alarmsApi?.create?.(ALARM_NAMES.CLOUD_SYNC, {
+      },
+    ],
+    [
+      ALARM_NAMES.CLOUD_SYNC,
+      {
         delayInMinutes: 1,
         periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES,
-      });
-    } catch {
-      // Ignore unsupported alarm environments
+      },
+    ],
+  ];
+
+  const scheduleAlarms = async ({ force = false } = {}) => {
+    if (!alarmsApi?.create) return;
+    for (const [name, spec] of alarmSpecs) {
+      try {
+        // On a normal worker wake, keep an existing alarm with the right
+        // cadence so its next fire time is not reset. Startup and install pass
+        // force because Chrome can clear alarms between sessions.
+        if (!force && typeof alarmsApi.get === "function") {
+          const existing = await alarmsApi.get(name);
+          if (existing && existing.periodInMinutes === spec.periodInMinutes) {
+            continue;
+          }
+        }
+        alarmsApi.create(name, spec);
+      } catch {
+        // Ignore unsupported alarm environments
+      }
     }
   };
 
@@ -3678,7 +3698,7 @@ export function installBackgroundAutomation(
   });
 
   runtimeApi?.onStartup?.addListener?.(() => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     invoke({
       type: RUNTIME_MESSAGE.BACKGROUND_SYNC_TICK,
       includeUpdateCheck: true,
@@ -3686,7 +3706,7 @@ export function installBackgroundAutomation(
   });
 
   runtimeApi?.onInstalled?.addListener?.((details) => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     if (details?.reason === "install") {
       const nowIso = new Date().toISOString();
       const extId = runtimeApi?.id || "";
