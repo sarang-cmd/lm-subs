@@ -5,6 +5,7 @@ import {
   weeklyFromCommits,
 } from "../lib/public-project-metrics.js";
 import { trackDownload } from "../lib/downloads.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 
 const API = "https://api.github.com/repos/sarang-cmd/lm-subs";
 const REPO_URL = "https://github.com/sarang-cmd/lm-subs";
@@ -19,9 +20,12 @@ const dateLabel = new Intl.DateTimeFormat("en", {
 });
 
 async function getJson(url) {
-  const response = await fetch(url, {
-    headers: { Accept: "application/vnd.github+json" },
-  });
+  const response = await fetchWithTimeout(
+    fetch,
+    url,
+    { headers: { Accept: "application/vnd.github+json" } },
+    12000
+  );
   if (!response.ok) throw new Error(`GitHub returned ${response.status}`);
   return response.json();
 }

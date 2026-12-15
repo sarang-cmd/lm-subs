@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 
 export function AuthCard({
   onAuthenticated,
@@ -31,11 +32,16 @@ export function AuthCard({
 
     setSendingCode(true);
     try {
-      const res = await fetch("/api/auth/email/send-code", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: trimmed }),
-      });
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/auth/email/send-code",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: trimmed }),
+        },
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         setError(data?.error || "Could not send a verification code.");
@@ -67,9 +73,12 @@ export function AuthCard({
     if (trimmedRaw.startsWith("lms_")) {
       setVerifyingCode(true);
       try {
-        const res = await fetch("/api/sync/state", {
-          headers: { Authorization: `Bearer ${trimmedRaw}` },
-        });
+        const res = await fetchWithTimeout(
+          fetch,
+          "/api/sync/state",
+          { headers: { Authorization: `Bearer ${trimmedRaw}` } },
+          12000
+        );
         const data = await res.json();
         if (!res.ok || !data?.ok || !data?.user) {
           setError(data?.error || "Invalid or expired local code.");
@@ -104,15 +113,20 @@ export function AuthCard({
 
     setVerifyingCode(true);
     try {
-      const res = await fetch("/api/auth/email/verify-code", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: cleanEmail,
-          code: cleanCode,
-          deviceLabel: "web",
-        }),
-      });
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/auth/email/verify-code",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: cleanEmail,
+            code: cleanCode,
+            deviceLabel: "web",
+          }),
+        },
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         setError(data?.error || "Incorrect or expired verification code.");
