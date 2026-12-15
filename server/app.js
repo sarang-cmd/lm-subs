@@ -118,6 +118,69 @@ function sanitizeRelativeRedirect(raw) {
   return s.slice(0, 240);
 }
 
+function stableEtagValue(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableEtagValue).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableEtagValue(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Builds a per-user weak ETag from row counts and latest update timestamps.
+ * The namespace and user id make tags for different accounts or endpoints
+ * distinct even when their counts and timestamps match.
+ */
+export function buildWeakEtag(namespace, parts) {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${namespace}:${stableEtagValue(parts)}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `W/"${digest}"`;
+}
+
+function normalizeEtagValue(tag) {
+  return String(tag || "")
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"|"$/g, "");
+}
+
+/** Weak comparison against every tag in an If-None-Match header. */
+export function ifNoneMatchMatches(headerValue, etag) {
+  if (!headerValue || !etag) return false;
+  const target = normalizeEtagValue(etag);
+  return String(headerValue)
+    .split(",")
+    .map((part) => part.trim())
+    .some((candidate) => {
+      if (!candidate) return false;
+      if (candidate === "*") return true;
+      return normalizeEtagValue(candidate) === target;
+    });
+}
+
+function fingerprintText(value) {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function nullableNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const PRIVATE_REVALIDATE_HEADERS = Object.freeze({
+  "Cache-Control": "private, no-cache",
+  Vary: "Authorization",
+});
+
 export function createSyncApp({
   dbPromise = null,
   encryptionSecret = "",
@@ -421,10 +484,20 @@ export function createSyncApp({
     cors({
       origin: (origin) => origin || "*",
       allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowHeaders: ["Content-Type", "Authorization", "If-None-Match"],
+      exposeHeaders: ["ETag"],
       maxAge: 86400,
     })
   );
+
+  // Every authenticated route stays out of shared caches unless the route
+  // explicitly opts into public caching (version, public metrics).
+  app.use("/api/*", async (c, next) => {
+    await next();
+    if (c.res && !c.res.headers.has("Cache-Control")) {
+      c.res.headers.set("Cache-Control", "private, no-store");
+    }
+  });
 
   app.get("/api/version", (c) => {
     let meta = {
@@ -1081,6 +1154,40 @@ export function createSyncApp({
 
     const includeSecrets = c.req.query("includeSecrets") === "1";
 
+    // Read the fingerprint in one statement so the counts and latest updated_at
+    // values come from the same snapshot. includeSecrets is part of the tag
+    // because the payload differs when decrypted keys are requested.
+    const fingerprintRes = await db.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM lmsubs_subtitles WHERE user_id = $1) AS subtitle_count,
+         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+            FROM lmsubs_subtitles WHERE user_id = $1) AS subtitles_latest,
+         (SELECT COUNT(*)::int FROM lmsubs_user_api_keys WHERE user_id = $1) AS key_count,
+         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+            FROM lmsubs_user_api_keys WHERE user_id = $1) AS keys_latest,
+         (SELECT COUNT(*)::int FROM lmsubs_user_settings WHERE user_id = $1) AS settings_count,
+         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+            FROM lmsubs_user_settings WHERE user_id = $1) AS settings_latest`,
+      [user.id]
+    );
+    const fingerprint = fingerprintRes.rows[0] || {};
+    const etag = buildWeakEtag("sync-pull", {
+      userId: user.id,
+      includeSecrets: includeSecrets ? "1" : "0",
+      subtitleCount: Number(fingerprint.subtitle_count) || 0,
+      subtitlesLatest: fingerprintText(fingerprint.subtitles_latest),
+      keyCount: Number(fingerprint.key_count) || 0,
+      keysLatest: fingerprintText(fingerprint.keys_latest),
+      settingsCount: Number(fingerprint.settings_count) || 0,
+      settingsLatest: fingerprintText(fingerprint.settings_latest),
+    });
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
+      });
+    }
+
     const [settingsRes, keysRes, subsRes] = await Promise.all([
       db.query(
         `SELECT settings_json, sync_prefs_json, updated_at
@@ -1165,6 +1272,10 @@ export function createSyncApp({
       Object.keys(rawSettings).length > 0
         ? rawSettings
         : null;
+
+    c.header("ETag", etag);
+    c.header("Cache-Control", PRIVATE_REVALIDATE_HEADERS["Cache-Control"]);
+    c.header("Vary", PRIVATE_REVALIDATE_HEADERS.Vary);
 
     return c.json({
       ok: true,
