@@ -958,50 +958,126 @@ export function createRuntimeDispatcher({
       getSubtitleCacheList(storageArea),
     ]);
 
-    // 1. Push only the categories the user explicitly opted into
-    const pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
-      method: "POST",
-      token,
-      body: {
-        syncPreferences: syncPrefs,
-        ...(syncPrefs.syncSettings ? { settings: localSettings } : {}),
-        ...(syncPrefs.syncApiKeys ? { apiKeys: localKeys } : {}),
-        deletedProviders,
-        deletedCacheKeys,
-        ...(syncPrefs.syncTranscripts
-          ? { subtitles: localSubtitles.slice(0, 35) }
-          : {}),
-      },
-      timeoutMs: 12000,
+    // 1. Push only changed categories and transcripts. An unchanged tick skips
+    // the POST entirely; pending deletions still flush.
+    const pushPlan = planCloudSyncPush({
+      profile,
+      syncPrefs,
+      localSettings,
+      localKeys,
+      localSubtitles,
+      deletedProviders,
+      deletedCacheKeys,
     });
-
-    const activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+    let pushRes = null;
+    let activeServerUrl = profile.serverUrl;
+    if (pushPlan.shouldPush) {
+      try {
+        pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
+          method: "POST",
+          token,
+          body: pushPlan.body,
+          timeoutMs: 12000,
+        });
+      } catch (err) {
+        // Keep deletions queued when the push itself fails so the next sync
+        // retries them instead of dropping them.
+        if (deletedProviders.length > 0 || deletedCacheKeys.length > 0) {
+          const prevState = profile.pushState || {
+            initialized: false,
+            prefsHash: "",
+            settingsHash: "",
+            apiKeysHash: "",
+            subtitleHashes: {},
+          };
+          await saveCloudSyncProfile(
+            {
+              pushState: {
+                ...prevState,
+                pendingDeletedProviders: [
+                  ...(prevState.pendingDeletedProviders || []),
+                  ...deletedProviders,
+                ],
+                pendingDeletedCacheKeys: [
+                  ...(prevState.pendingDeletedCacheKeys || []),
+                  ...deletedCacheKeys,
+                ],
+              },
+            },
+            storageArea
+          ).catch(() => {});
+        }
+        throw err;
+      }
+      activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+      // Persist fingerprints now so a later pull failure does not repeat the
+      // same upload on the next tick.
+      await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pushState: pushPlan.nextPushState,
+        },
+        storageArea
+      );
+    }
 
     if (pushOnly) {
       const updated = await saveCloudSyncProfile(
         {
           serverUrl: activeServerUrl,
           connected: true,
-          syncPreferences: pushRes.summary?.syncPreferences || syncPrefs,
-          keyHints: pushRes.summary?.keyHints || profile.keyHints,
-          subtitleCount: pushRes.summary?.subtitleCount ?? profile.subtitleCount,
-          lastSyncedAt: pushRes.syncedAt || new Date().toISOString(),
+          syncPreferences: pushRes?.summary?.syncPreferences || syncPrefs,
+          keyHints: pushRes?.summary?.keyHints || profile.keyHints,
+          subtitleCount: pushRes?.summary?.subtitleCount ?? profile.subtitleCount,
+          lastSyncedAt: pushRes?.syncedAt || new Date().toISOString(),
         },
         storageArea
       );
       return { ok: true, profile: updated };
     }
 
-    // 2. Pull merged settings, decrypted API keys, and subtitles for opted-in categories
+    // 2. Conditional pull: send the stored weak ETag and skip merging on 304.
+    const pullHeaders = {};
+    if (profile.pullEtag && activeServerUrl === profile.serverUrl) {
+      pullHeaders["If-None-Match"] = profile.pullEtag;
+    }
     const pullRes = await callSyncApi(
       activeServerUrl,
       `/api/sync/pull?includeSecrets=${syncPrefs.syncApiKeys ? "1" : "0"}`,
       {
         method: "GET",
         token,
+        headers: pullHeaders,
         timeoutMs: 12000,
       }
     );
+
+    if (pullRes.notModified) {
+      const updatedProfile = await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pullEtag: pullRes._etag || profile.pullEtag,
+          lastSyncedAt: new Date().toISOString(),
+          ...(pushRes?.summary
+            ? {
+                syncPreferences: pushRes.summary.syncPreferences || syncPrefs,
+                keyHints: pushRes.summary.keyHints || profile.keyHints,
+                subtitleCount:
+                  pushRes.summary.subtitleCount ?? profile.subtitleCount,
+              }
+            : {}),
+        },
+        storageArea
+      );
+      return {
+        ok: true,
+        notModified: true,
+        profile: updatedProfile,
+        mergeResult: { addedEntries: [], updatedEntries: [] },
+      };
+    }
 
     const mergedPrefs = pullRes.syncPreferences || syncPrefs;
 
@@ -1039,6 +1115,11 @@ export function createRuntimeDispatcher({
       }
     }
 
+    const accountChanged = Boolean(
+      profile.user?.id &&
+        pullRes.user?.id &&
+        profile.user.id !== pullRes.user.id
+    );
     const updatedProfile = await saveCloudSyncProfile(
       {
         serverUrl: activeServerUrl,
@@ -1050,6 +1131,12 @@ export function createRuntimeDispatcher({
           ? pullRes.subtitles.length
           : 0,
         lastSyncedAt: pullRes.syncedAt || new Date().toISOString(),
+        pullEtag: pullRes._etag || "",
+        ...(accountChanged
+          ? { pushState: null }
+          : pushRes
+            ? { pushState: pushPlan.nextPushState }
+            : {}),
       },
       storageArea
     );
@@ -1415,6 +1502,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1441,6 +1531,9 @@ export function createRuntimeDispatcher({
           keyHints: meRes.summary?.keyHints || {},
           subtitleCount: meRes.summary?.subtitleCount || 0,
           lastSyncedAt: new Date().toISOString(),
+          pullEtag: "",
+          notificationsEtag: "",
+          pushState: null,
         },
         storageArea
       );
@@ -1468,6 +1561,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1487,6 +1583,10 @@ export function createRuntimeDispatcher({
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
 
     return runBidirectionalCloudSync();
   }
@@ -1537,6 +1637,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1557,6 +1660,10 @@ export function createRuntimeDispatcher({
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
 
     return runBidirectionalCloudSync();
   }
@@ -1584,6 +1691,9 @@ export function createRuntimeDispatcher({
           syncPreferences: res.syncPreferences || profile.syncPreferences,
           keyHints: res.summary?.keyHints || {},
           subtitleCount: res.summary?.subtitleCount ?? profile.subtitleCount,
+          ...(msg?.purgeDisabled
+            ? { pullEtag: "", pushState: null }
+            : {}),
         },
         storageArea
       );
@@ -1629,6 +1739,10 @@ export function createRuntimeDispatcher({
         user: null,
         keyHints: {},
         subtitleCount: 0,
+        lastSyncedAt: null,
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
