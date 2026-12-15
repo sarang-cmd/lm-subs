@@ -1265,10 +1265,10 @@ export function createSyncApp({
           provider: r.provider,
           model: r.model,
           cueCount: Number(r.cue_count) || 0,
-          spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-          originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-          extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-          latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+          spokenSeconds: nullableNumber(r.spoken_seconds),
+          originalBytes: nullableNumber(r.original_bytes),
+          extractedBytes: nullableNumber(r.extracted_bytes),
+          latencyMs: nullableNumber(r.latency_ms),
           failoverUsed: Boolean(r.failover_used),
           cues: Array.isArray(r.cues_json) ? r.cues_json : [],
           savedAt: r.updated_at,
@@ -1646,10 +1646,10 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-        originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
+        originalBytes: nullableNumber(r.original_bytes),
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
         cues: Array.isArray(r.cues_json) ? r.cues_json : [],
         savedAt: r.updated_at,
@@ -1749,7 +1749,7 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
         cues: Array.isArray(r.cues_json) ? r.cues_json : normalizedCues,
         savedAt: r.updated_at,
       },
@@ -1957,7 +1957,7 @@ export function createSyncApp({
       provider: r.provider,
       model: r.model,
       cueCount: Number(r.cue_count) || 0,
-      spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
+      spokenSeconds: nullableNumber(r.spoken_seconds),
       cues: Array.isArray(r.cues_json) ? r.cues_json : [],
       savedAt: r.updated_at,
     }));
@@ -2059,8 +2059,14 @@ export function createSyncApp({
 
     for (const r of subs) {
       const cues = Array.isArray(r.cues_json) ? r.cues_json : [];
-      const cueCount = Number(r.cue_count) || cues.length;
-      const spokenSec = Number(r.spoken_seconds) || estimateSpokenSeconds(cues);
+      const cueCount =
+        r.cue_count === null || r.cue_count === undefined
+          ? cues.length
+          : Number(r.cue_count) || 0;
+      const spokenSec =
+        r.spoken_seconds === null || r.spoken_seconds === undefined
+          ? estimateSpokenSeconds(cues)
+          : Number(r.spoken_seconds) || 0;
       const byteStats = resolveAvoidedVideoBytes({
         originalBytes: Number(r.original_bytes) || 0,
         extractedBytes: Number(r.extracted_bytes) || 0,
@@ -2170,8 +2176,8 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
       })),
       recentTranscripts: subs.slice(0, 15).map((r) => ({
@@ -2181,10 +2187,10 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-        originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
+        originalBytes: nullableNumber(r.original_bytes),
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
         savedAt: r.updated_at,
       })),
