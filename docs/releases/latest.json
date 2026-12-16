@@ -1,9 +1,9 @@
 {
   "version": "0.2.9",
-  "buildId": "2773e9dd0490",
+  "buildId": "3d3c01046145",
   "zipUrl": "/releases/lm-subs-latest.zip",
   "versionedZipUrl": "/releases/lm-subs-v0.2.9.zip",
-  "zipSha256": "b207c02ce54ce59d776484bc8780f85d315383f2fb452a248f3f406eeee2ea9d",
+  "zipSha256": "29704eb506dff2d0dd322b76df0ea511abeb150c6038d741f5217b8edaf63a27",
   "fileCount": 14,
   "notes": {
     "version": "0.2.9",

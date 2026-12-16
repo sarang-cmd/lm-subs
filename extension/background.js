@@ -4851,8 +4851,8 @@ function refreshCloudSyncPushState(prevState, {
     pendingDeletedProviders: [],
     pendingDeletedCacheKeys: []
   };
-  const pulledKeys = new Set(
-    (Array.isArray(pulledSubtitles) ? pulledSubtitles : []).map((sub) => sub?.cacheKey).filter((key) => typeof key === "string" && key)
+  const pulledByKey = new Map(
+    (Array.isArray(pulledSubtitles) ? pulledSubtitles : []).filter((sub) => typeof sub?.cacheKey === "string" && sub.cacheKey).map((sub) => [sub.cacheKey, sub])
   );
   const transcriptSyncOn = syncPrefs?.syncTranscripts !== false;
   let subtitleHashes = {};
@@ -4861,11 +4861,18 @@ function refreshCloudSyncPushState(prevState, {
     const localByKey = new Map(
       (Array.isArray(localSubtitles) ? localSubtitles : []).filter((sub) => sub?.cacheKey).map((sub) => [sub.cacheKey, sub])
     );
-    for (const key of pulledKeys) {
+    for (const [key, pulled] of pulledByKey) {
       const sub = localByKey.get(key);
       if (!sub || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
-      const payload = compactSubtitleForSync(sub);
-      subtitleHashes[payload.cacheKey] = hashSyncPayload(payload);
+      if (!pulled || !Array.isArray(pulled.cues) || pulled.cues.length === 0) {
+        continue;
+      }
+      const localPayload = compactSubtitleForSync(sub);
+      const localHash = hashSyncPayload(localPayload);
+      if (localHash !== hashSyncPayload(compactSubtitleForSync(pulled))) {
+        continue;
+      }
+      subtitleHashes[localPayload.cacheKey] = localHash;
     }
   }
   return {
@@ -6207,12 +6214,23 @@ ${howToApply}` : howToApply,
           purgeDisabled: Boolean(msg?.purgeDisabled)
         }
       });
+      const updatedPrefs = res.syncPreferences || profile.syncPreferences;
+      const prevPushState = normalizeCloudSyncPushState(profile.pushState);
+      const purgedPushState = prevPushState ? {
+        ...prevPushState,
+        subtitleHashes: updatedPrefs?.syncTranscripts === false ? {} : prevPushState.subtitleHashes || {},
+        settingsHash: updatedPrefs?.syncSettings === false ? "" : prevPushState.settingsHash || "",
+        apiKeysHash: updatedPrefs?.syncApiKeys === false ? "" : prevPushState.apiKeysHash || ""
+      } : null;
       const updated = await saveCloudSyncProfile(
         {
-          syncPreferences: res.syncPreferences || profile.syncPreferences,
+          syncPreferences: updatedPrefs,
           keyHints: res.summary?.keyHints || {},
           subtitleCount: res.summary?.subtitleCount ?? profile.subtitleCount,
-          ...msg?.purgeDisabled ? { pullEtag: "", pushState: null } : {}
+          ...msg?.purgeDisabled ? {
+            pullEtag: "",
+            ...purgedPushState ? { pushState: purgedPushState } : {}
+          } : {}
         },
         storageArea
       );
