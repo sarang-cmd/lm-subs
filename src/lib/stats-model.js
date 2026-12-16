@@ -261,7 +261,7 @@ export function buildUnifiedStatsReport({
         language: r.language || "en",
         cueCount: Number(r.cueCount || r.cues?.length || 0),
         savedBytes: byteInfo.savedBytes,
-        latencyMs: r.latencyMs || null,
+        latencyMs: r.latencyMs ?? null,
         updatedAt: r.updatedAt || r.createdAt || null,
       };
     });

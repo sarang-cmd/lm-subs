@@ -52,6 +52,7 @@ import {
   resolveReleaseNotes,
 } from "../lib/release-notes.js";
 import { resolveSubtitleCacheKey } from "../lib/decide.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 import {
   getProviderOriginPattern,
   getProviderSpec,
@@ -82,6 +83,7 @@ import {
   MAX_DEBUG_LOGS,
   mergeCloudSubtitlesIntoCache,
   mergeSecretApiKeysFromCloud,
+  normalizeCloudSyncPushState,
   normalizeSyncServerUrl,
   recordNotebookLmTelemetry,
   sanitizeDebugMessage,
@@ -109,6 +111,312 @@ const MAX_SINGLE_M4A_FOR_ALL_PROVIDERS = 22 * 1024 * 1024;
 const MAX_SAFE_IPC_DECODE_BYTES = 38 * 1024 * 1024;
 const RANGE_EXTRACTION_THRESHOLD_BYTES = 3 * 1024 * 1024;
 const MEDIA_HEADER_TIMEOUT_MS = 4500;
+
+const GITHUB_REPO_SLUG = "sarang-cmd/lm-subs";
+const GITHUB_RAW_MAIN_BASE = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/main`;
+const GITHUB_RAW_DOCS_BASE = `${GITHUB_RAW_MAIN_BASE}/docs`;
+const GITHUB_RAW_RELEASE_META_URL = `${GITHUB_RAW_DOCS_BASE}/releases/latest.json`;
+const GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO_SLUG}/releases/latest`;
+
+// Cloud sync is a background safety net, not a realtime feed. Five days for
+// release metadata keeps idle installs quiet; browser start still checks once.
+export const CLOUD_SYNC_PERIOD_MINUTES = 30;
+export const UPDATE_CHECK_PERIOD_MINUTES = 5 * 24 * 60;
+const RELEASE_META_TIMEOUT_MS = 4000;
+const RELEASE_ZIP_TIMEOUT_MS = 30000;
+const LOCAL_META_TIMEOUT_MS = 2000;
+
+function canonicalizeSyncValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeSyncValue);
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      const item = value[key];
+      if (item !== undefined) out[key] = canonicalizeSyncValue(item);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Deterministic short hash used to skip unchanged cloud uploads. */
+export function hashSyncPayload(value) {
+  const text = JSON.stringify(canonicalizeSyncValue(value));
+  let h1 = 0xdeadbeef ^ text.length;
+  let h2 = 0x41c6ce57 ^ text.length;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 =
+    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 =
+    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (
+    (h2 >>> 0).toString(16).padStart(8, "0") +
+    (h1 >>> 0).toString(16).padStart(8, "0")
+  );
+}
+
+export function resolveReleaseZipUrl(meta, serverBase, assetBase = "") {
+  const raw = String(meta?.zipUrl || "/releases/lm-subs-latest.zip");
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const suffix = raw.startsWith("/") ? raw : `/${raw}`;
+  if (assetBase) return `${assetBase.replace(/\/+$/, "")}${suffix}`;
+  return `${String(serverBase || HOSTED_CLOUD_URL).replace(/\/+$/, "")}${suffix}`;
+}
+
+export function buildReleaseZipCandidates(primaryUrl, serverBase) {
+  const candidates = [];
+  const add = (url) => {
+    if (url && !candidates.includes(url)) candidates.push(url);
+  };
+  add(primaryUrl);
+  let filename = "lm-subs-latest.zip";
+  try {
+    const parsed = new URL(primaryUrl);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const releaseIndex = parts.lastIndexOf("releases");
+    if (releaseIndex >= 0 && parts[releaseIndex + 1]) {
+      filename = parts[releaseIndex + 1];
+    }
+  } catch {
+    // Keep default filename
+  }
+  if (serverBase) add(`${serverBase.replace(/\/+$/, "")}/releases/${filename}`);
+  add(`${GITHUB_RAW_DOCS_BASE}/releases/${filename}`);
+  return candidates;
+}
+
+export function compactSubtitleForSync(sub) {
+  return {
+    cacheKey: String(sub.cacheKey),
+    artifactId: sub.artifactId || null,
+    notebookId: sub.notebookId || null,
+    mediaToken: sub.mediaToken || null,
+    title: sub.title || "Video Overview",
+    language: sub.language || "en",
+    provider: sub.provider || null,
+    model: sub.model || null,
+    originalBytes: sub.originalBytes ?? null,
+    extractedBytes: sub.extractedBytes ?? null,
+    latencyMs: sub.latencyMs ?? null,
+    failoverUsed: Boolean(sub.failoverUsed),
+    cues: Array.isArray(sub.cues) ? sub.cues : [],
+  };
+}
+
+/**
+ * Plans one cloud push: sends only categories and transcripts whose content
+ * hash differs from the last successful push. Pending deletions are retried
+ * until a push succeeds, so a failed request cannot drop a local delete.
+ */
+export function planCloudSyncPush({
+  profile,
+  syncPrefs,
+  localSettings = {},
+  localKeys = {},
+  localSubtitles = [],
+  deletedProviders = [],
+  deletedCacheKeys = [],
+} = {}) {
+  const prev = profile?.pushState || null;
+  const prevHashes = prev?.subtitleHashes || {};
+  const cleanList = (list) =>
+    [
+      ...new Set(
+        (Array.isArray(list) ? list : [])
+          .filter((item) => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      ),
+    ];
+  const pendingDeletedProviders = cleanList([
+    ...(Array.isArray(prev?.pendingDeletedProviders)
+      ? prev.pendingDeletedProviders
+      : []),
+    ...deletedProviders,
+  ]);
+  const pendingDeletedCacheKeys = cleanList([
+    ...(Array.isArray(prev?.pendingDeletedCacheKeys)
+      ? prev.pendingDeletedCacheKeys
+      : []),
+    ...deletedCacheKeys,
+  ]);
+
+  const firstSync = !prev?.initialized;
+  const prefsHash = hashSyncPayload(syncPrefs);
+  const settingsHash = hashSyncPayload(localSettings || {});
+  const apiKeysHash = hashSyncPayload(localKeys || {});
+
+  const subtitleEntries = (Array.isArray(localSubtitles) ? localSubtitles : [])
+    .slice(0, 60)
+    .filter(
+      (sub) =>
+        sub?.cacheKey && Array.isArray(sub.cues) && sub.cues.length > 0
+    )
+    .map((sub) => compactSubtitleForSync(sub))
+    .map((payload) => ({
+      cacheKey: payload.cacheKey,
+      hash: hashSyncPayload(payload),
+      payload,
+    }));
+
+  const prefsChanged = firstSync || prev.prefsHash !== prefsHash;
+  const settingsChanged =
+    syncPrefs.syncSettings && (firstSync || prev.settingsHash !== settingsHash);
+  const apiKeysChanged =
+    syncPrefs.syncApiKeys && (firstSync || prev.apiKeysHash !== apiKeysHash);
+  const changedSubtitles = syncPrefs.syncTranscripts
+    ? (firstSync
+        ? subtitleEntries
+        : subtitleEntries.filter(
+            (entry) => prevHashes[entry.cacheKey] !== entry.hash
+          )
+      ).map((entry) => entry.payload)
+    : [];
+
+  const hasDeletions =
+    pendingDeletedProviders.length > 0 || pendingDeletedCacheKeys.length > 0;
+  const shouldPush =
+    firstSync ||
+    prefsChanged ||
+    settingsChanged ||
+    apiKeysChanged ||
+    changedSubtitles.length > 0 ||
+    hasDeletions;
+
+  const body = shouldPush
+    ? {
+        ...(prefsChanged ? { syncPreferences: syncPrefs } : {}),
+        ...(settingsChanged ? { settings: localSettings || {} } : {}),
+        ...(apiKeysChanged ? { apiKeys: localKeys || {} } : {}),
+        ...(pendingDeletedProviders.length > 0
+          ? { deletedProviders: pendingDeletedProviders }
+          : {}),
+        ...(pendingDeletedCacheKeys.length > 0
+          ? { deletedCacheKeys: pendingDeletedCacheKeys }
+          : {}),
+        ...(changedSubtitles.length > 0
+          ? { subtitles: changedSubtitles }
+          : {}),
+      }
+    : null;
+
+  const subtitleHashes = syncPrefs.syncTranscripts
+    ? Object.fromEntries(
+        subtitleEntries.map((entry) => [entry.cacheKey, entry.hash])
+      )
+    : { ...prevHashes };
+
+  const nextPushState = shouldPush
+    ? {
+        initialized: true,
+        prefsHash,
+        settingsHash: syncPrefs.syncSettings
+          ? settingsHash
+          : prev?.settingsHash || "",
+        apiKeysHash: syncPrefs.syncApiKeys
+          ? apiKeysHash
+          : prev?.apiKeysHash || "",
+        subtitleHashes,
+        pendingDeletedProviders: [],
+        pendingDeletedCacheKeys: [],
+      }
+    : prev;
+
+  return {
+    shouldPush,
+    body,
+    firstSync,
+    changedSubtitleCount: changedSubtitles.length,
+    nextPushState,
+  };
+}
+
+/**
+ * Updates the local push baseline with the merged vault after a full pull.
+ * Remote-added settings, keys and transcripts then count as already synced,
+ * so the next local edit does not re-upload them. Local-only transcripts keep
+ * their previous hash and are not pushed unless they change locally.
+ */
+export function refreshCloudSyncPushState(
+  prevState,
+  {
+    syncPrefs = {},
+    localSettings = {},
+    localKeys = {},
+    localSubtitles = [],
+    pulledSubtitles = [],
+  } = {}
+) {
+  const base = normalizeCloudSyncPushState(prevState) || {
+    initialized: false,
+    prefsHash: "",
+    settingsHash: "",
+    apiKeysHash: "",
+    subtitleHashes: {},
+    pendingDeletedProviders: [],
+    pendingDeletedCacheKeys: [],
+  };
+  const pulledByKey = new Map(
+    (Array.isArray(pulledSubtitles) ? pulledSubtitles : [])
+      .filter((sub) => typeof sub?.cacheKey === "string" && sub.cacheKey)
+      .map((sub) => [sub.cacheKey, sub])
+  );
+  const transcriptSyncOn = syncPrefs?.syncTranscripts !== false;
+  let subtitleHashes = {};
+  if (transcriptSyncOn) {
+    subtitleHashes = { ...(base.subtitleHashes || {}) };
+    const localByKey = new Map(
+      (Array.isArray(localSubtitles) ? localSubtitles : [])
+        .filter((sub) => sub?.cacheKey)
+        .map((sub) => [sub.cacheKey, sub])
+    );
+    // Only rows whose local content matches the pulled content are known to be
+    // synced. A local edit made while the pull ran keeps its previous baseline,
+    // so the next push uploads that edit instead of treating it as synced.
+    for (const [key, pulled] of pulledByKey) {
+      const sub = localByKey.get(key);
+      if (!sub || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
+      if (
+        !pulled ||
+        !Array.isArray(pulled.cues) ||
+        pulled.cues.length === 0
+      ) {
+        continue;
+      }
+      const localPayload = compactSubtitleForSync(sub);
+      const localHash = hashSyncPayload(localPayload);
+      if (localHash !== hashSyncPayload(compactSubtitleForSync(pulled))) {
+        continue;
+      }
+      subtitleHashes[localPayload.cacheKey] = localHash;
+    }
+  }
+  return {
+    initialized: true,
+    prefsHash: hashSyncPayload(syncPrefs || {}),
+    // A category disabled on the server clears its baseline so enabling it
+    // later uploads local data instead of assuming a rejected push landed.
+    settingsHash:
+      syncPrefs?.syncSettings === false
+        ? ""
+        : hashSyncPayload(localSettings || {}),
+    apiKeysHash:
+      syncPrefs?.syncApiKeys === false
+        ? ""
+        : hashSyncPayload(localKeys || {}),
+    subtitleHashes,
+    pendingDeletedProviders: base.pendingDeletedProviders || [],
+    pendingDeletedCacheKeys: base.pendingDeletedCacheKeys || [],
+  };
+}
 
 function base64ToUint8(b64) {
   if (typeof Buffer !== "undefined") {
@@ -642,7 +950,13 @@ export function createRuntimeDispatcher({
   async function callSyncApi(
     serverUrl,
     path,
-    { method = "GET", token = "", body = null, timeoutMs = 10000 } = {}
+    {
+      method = "GET",
+      token = "",
+      body = null,
+      headers: extraHeaders = {},
+      timeoutMs = 10000,
+    } = {}
   ) {
     const primaryBase = normalizeSyncServerUrl(serverUrl);
     const basesToTry = [primaryBase];
@@ -652,19 +966,30 @@ export function createRuntimeDispatcher({
 
     let lastErr = null;
     for (const base of basesToTry) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const headers = {};
+      const headers = { ...(extraHeaders || {}) };
       if (body !== null) headers["Content-Type"] = "application/json";
       if (token) headers.Authorization = `Bearer ${token}`;
 
       try {
-        const res = await fetchImpl(`${base}${path}`, {
-          method,
-          headers,
-          body: body !== null ? JSON.stringify(body) : undefined,
-          signal: controller.signal,
-        });
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          `${base}${path}`,
+          {
+            method,
+            headers,
+            body: body !== null ? JSON.stringify(body) : undefined,
+          },
+          timeoutMs
+        );
+        const etag = res.headers?.get?.("etag") || "";
+        if (res.status === 304) {
+          return {
+            ok: true,
+            notModified: true,
+            _resolvedBase: base,
+            _etag: etag,
+          };
+        }
         const json = await res.json().catch(() => null);
         if (!res.ok || !json?.ok) {
           const errMsg = json?.error || `Cloud service returned HTTP ${res.status}`;
@@ -674,15 +999,15 @@ export function createRuntimeDispatcher({
           throw err;
         }
         json._resolvedBase = base;
+        if (etag) json._etag = etag;
         return json;
       } catch (err) {
         lastErr = err;
+        if (err?.code === "ETIMEDOUT") break;
         // Only try localhost fallback on network failure or 404 from unconfigured preview domain
         if (err?.status && err.status !== 404 && err.status < 500) {
           break;
         }
-      } finally {
-        clearTimeout(timer);
       }
     }
     throw lastErr || new Error("Could not reach LM Subs cloud service.");
@@ -717,7 +1042,18 @@ export function createRuntimeDispatcher({
     }
   }
 
-  async function runBidirectionalCloudSync({
+  // Serialize sync runs inside this worker so overlapping alarm, popup and
+  // auto-save syncs cannot overwrite each other's pushState or pending deletes.
+  let cloudSyncTail = Promise.resolve();
+  function runBidirectionalCloudSync(options = {}) {
+    const run = cloudSyncTail
+      .catch(() => {})
+      .then(() => runBidirectionalCloudSyncInternal(options));
+    cloudSyncTail = run;
+    return run;
+  }
+
+  async function runBidirectionalCloudSyncInternal({
     deletedProviders = [],
     deletedCacheKeys = [],
     pushOnly = false,
@@ -743,50 +1079,126 @@ export function createRuntimeDispatcher({
       getSubtitleCacheList(storageArea),
     ]);
 
-    // 1. Push only the categories the user explicitly opted into
-    const pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
-      method: "POST",
-      token,
-      body: {
-        syncPreferences: syncPrefs,
-        ...(syncPrefs.syncSettings ? { settings: localSettings } : {}),
-        ...(syncPrefs.syncApiKeys ? { apiKeys: localKeys } : {}),
-        deletedProviders,
-        deletedCacheKeys,
-        ...(syncPrefs.syncTranscripts
-          ? { subtitles: localSubtitles.slice(0, 35) }
-          : {}),
-      },
-      timeoutMs: 12000,
+    // 1. Push only changed categories and transcripts. An unchanged tick skips
+    // the POST entirely; pending deletions still flush.
+    const pushPlan = planCloudSyncPush({
+      profile,
+      syncPrefs,
+      localSettings,
+      localKeys,
+      localSubtitles,
+      deletedProviders,
+      deletedCacheKeys,
     });
-
-    const activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+    let pushRes = null;
+    let activeServerUrl = profile.serverUrl;
+    if (pushPlan.shouldPush) {
+      try {
+        pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
+          method: "POST",
+          token,
+          body: pushPlan.body,
+          timeoutMs: 12000,
+        });
+      } catch (err) {
+        // Keep deletions queued when the push itself fails so the next sync
+        // retries them instead of dropping them.
+        if (deletedProviders.length > 0 || deletedCacheKeys.length > 0) {
+          const prevState = profile.pushState || {
+            initialized: false,
+            prefsHash: "",
+            settingsHash: "",
+            apiKeysHash: "",
+            subtitleHashes: {},
+          };
+          await saveCloudSyncProfile(
+            {
+              pushState: {
+                ...prevState,
+                pendingDeletedProviders: [
+                  ...(prevState.pendingDeletedProviders || []),
+                  ...deletedProviders,
+                ],
+                pendingDeletedCacheKeys: [
+                  ...(prevState.pendingDeletedCacheKeys || []),
+                  ...deletedCacheKeys,
+                ],
+              },
+            },
+            storageArea
+          ).catch(() => {});
+        }
+        throw err;
+      }
+      activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+      // Persist fingerprints now so a later pull failure does not repeat the
+      // same upload on the next tick.
+      await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pushState: pushPlan.nextPushState,
+        },
+        storageArea
+      );
+    }
 
     if (pushOnly) {
       const updated = await saveCloudSyncProfile(
         {
           serverUrl: activeServerUrl,
           connected: true,
-          syncPreferences: pushRes.summary?.syncPreferences || syncPrefs,
-          keyHints: pushRes.summary?.keyHints || profile.keyHints,
-          subtitleCount: pushRes.summary?.subtitleCount ?? profile.subtitleCount,
-          lastSyncedAt: pushRes.syncedAt || new Date().toISOString(),
+          syncPreferences: pushRes?.summary?.syncPreferences || syncPrefs,
+          keyHints: pushRes?.summary?.keyHints || profile.keyHints,
+          subtitleCount: pushRes?.summary?.subtitleCount ?? profile.subtitleCount,
+          lastSyncedAt: pushRes?.syncedAt || new Date().toISOString(),
         },
         storageArea
       );
       return { ok: true, profile: updated };
     }
 
-    // 2. Pull merged settings, decrypted API keys, and subtitles for opted-in categories
+    // 2. Conditional pull: send the stored weak ETag and skip merging on 304.
+    const pullHeaders = {};
+    if (profile.pullEtag && activeServerUrl === profile.serverUrl) {
+      pullHeaders["If-None-Match"] = profile.pullEtag;
+    }
     const pullRes = await callSyncApi(
       activeServerUrl,
       `/api/sync/pull?includeSecrets=${syncPrefs.syncApiKeys ? "1" : "0"}`,
       {
         method: "GET",
         token,
+        headers: pullHeaders,
         timeoutMs: 12000,
       }
     );
+
+    if (pullRes.notModified) {
+      const updatedProfile = await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pullEtag: pullRes._etag || profile.pullEtag,
+          lastSyncedAt: new Date().toISOString(),
+          ...(pushRes?.summary
+            ? {
+                syncPreferences: pushRes.summary.syncPreferences || syncPrefs,
+                keyHints: pushRes.summary.keyHints || profile.keyHints,
+                subtitleCount:
+                  pushRes.summary.subtitleCount ?? profile.subtitleCount,
+              }
+            : {}),
+        },
+        storageArea
+      );
+      return {
+        ok: true,
+        notModified: true,
+        profile: updatedProfile,
+        mergeResult: { addedEntries: [], updatedEntries: [] },
+      };
+    }
 
     const mergedPrefs = pullRes.syncPreferences || syncPrefs;
 
@@ -824,6 +1236,29 @@ export function createRuntimeDispatcher({
       }
     }
 
+    const accountChanged = Boolean(
+      profile.user?.id &&
+        pullRes.user?.id &&
+        profile.user.id !== pullRes.user.id
+    );
+    let nextPushState = null;
+    if (!accountChanged) {
+      const [mergedSettings, mergedKeys, mergedSubtitles] = await Promise.all([
+        getSettings(storageArea),
+        getSecretApiKeysMap(storageArea),
+        getSubtitleCacheList(storageArea),
+      ]);
+      const previousPushState = pushRes
+        ? pushPlan.nextPushState
+        : profile.pushState;
+      nextPushState = refreshCloudSyncPushState(previousPushState, {
+        syncPrefs: mergedPrefs,
+        localSettings: mergedSettings,
+        localKeys: mergedKeys,
+        localSubtitles: mergedSubtitles,
+        pulledSubtitles: Array.isArray(pullRes.subtitles) ? pullRes.subtitles : [],
+      });
+    }
     const updatedProfile = await saveCloudSyncProfile(
       {
         serverUrl: activeServerUrl,
@@ -835,6 +1270,8 @@ export function createRuntimeDispatcher({
           ? pullRes.subtitles.length
           : 0,
         lastSyncedAt: pullRes.syncedAt || new Date().toISOString(),
+        pullEtag: pullRes._etag || "",
+        pushState: nextPushState,
       },
       storageArea
     );
@@ -880,7 +1317,12 @@ export function createRuntimeDispatcher({
       if (runtimeApi?.getURL) {
         const metaUrl = runtimeApi.getURL("build-meta.json");
         if (metaUrl && metaUrl.startsWith("chrome-extension://")) {
-          const res = await fetchImpl(metaUrl, { cache: "no-store" });
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            metaUrl,
+            { cache: "no-store" },
+            LOCAL_META_TIMEOUT_MS
+          );
           if (res?.ok) {
             const json = await res.json();
             if (typeof json?.buildId === "string") {
@@ -895,25 +1337,110 @@ export function createRuntimeDispatcher({
     return { version: manifestVersion, buildId };
   }
 
+  function buildRemoteReleaseMeta(
+    json,
+    { serverBase, assetBase = "", source = "server" }
+  ) {
+    const version = String(json.version);
+    return {
+      version,
+      buildId: String(json.buildId || ""),
+      zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
+      zipSha256: String(json.zipSha256 || ""),
+      serverBase,
+      assetBase,
+      source,
+      notes: resolveReleaseNotes(version, json.notes || null),
+    };
+  }
+
+  async function fetchGitHubLatestReleaseMeta() {
+    try {
+      const apiRes = await fetchWithTimeout(
+        fetchImpl,
+        GITHUB_LATEST_RELEASE_API_URL,
+        {
+          cache: "no-store",
+          headers: { Accept: "application/vnd.github+json" },
+        },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!apiRes?.ok) return null;
+      const release = await apiRes.json().catch(() => null);
+      const tag = String(release?.tag_name || "").trim();
+      if (!tag) return null;
+      const encodedTag = encodeURIComponent(tag);
+      const tagDocsBase = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/${encodedTag}/docs`;
+      const metaRes = await fetchWithTimeout(
+        fetchImpl,
+        `${tagDocsBase}/releases/latest.json`,
+        { cache: "no-store" },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!metaRes?.ok) return null;
+      const meta = await metaRes.json().catch(() => null);
+      if (!meta?.version) return null;
+      return { meta, assetBase: tagDocsBase };
+    } catch {
+      return null;
+    }
+  }
+
   async function fetchRemoteReleaseMeta(serverBase) {
     const base = normalizeSyncServerUrl(serverBase || HOSTED_CLOUD_URL);
-    for (const candidate of [`${base}/releases/latest.json`, `${base}/api/version`]) {
+    const attempts = [
+      {
+        kind: "json",
+        url: GITHUB_RAW_RELEASE_META_URL,
+        assetBase: GITHUB_RAW_DOCS_BASE,
+        source: "github-raw",
+      },
+      { kind: "github-release", source: "github-release" },
+      {
+        kind: "json",
+        url: `${base}/releases/latest.json`,
+        assetBase: "",
+        source: "vercel-release",
+      },
+      {
+        kind: "json",
+        url: `${base}/api/version`,
+        assetBase: "",
+        source: "vercel-version",
+      },
+    ];
+    for (const attempt of attempts) {
       try {
-        const res = await fetchImpl(candidate, { cache: "no-store" });
+        if (attempt.kind === "github-release") {
+          const githubMeta = await fetchGitHubLatestReleaseMeta();
+          if (githubMeta) {
+            return buildRemoteReleaseMeta(githubMeta.meta, {
+              serverBase: base,
+              assetBase: githubMeta.assetBase,
+              source: attempt.source,
+            });
+          }
+          continue;
+        }
+        // GitHub raw and the GitHub API send CORS headers, so metadata works
+        // in the extension without host permissions or Vercel origin traffic.
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          attempt.url,
+          { cache: "no-store" },
+          RELEASE_META_TIMEOUT_MS
+        );
         if (!res?.ok) continue;
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
         if (json?.version) {
-          return {
-            version: String(json.version),
-            buildId: String(json.buildId || ""),
-            zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
-            zipSha256: String(json.zipSha256 || ""),
+          return buildRemoteReleaseMeta(json, {
             serverBase: base,
-            notes: resolveReleaseNotes(String(json.version), json.notes || null),
-          };
+            assetBase: attempt.assetBase,
+            source: attempt.source,
+          });
         }
       } catch {
-        // Try fallback endpoint
+        // Try next candidate
       }
     }
     throw new Error("Could not reach LM Subs release server.");
@@ -943,9 +1470,35 @@ export function createRuntimeDispatcher({
       : `${base}${rawZipUrl.startsWith("/") ? "" : "/"}${rawZipUrl}`;
     const expectedSha = zipSha256 || prevStatus.zipSha256 || "";
 
-    const res = await fetchImpl(resolvedZipUrl, { cache: "no-store" });
-    if (!res?.ok) {
-      throw new Error(`Failed to download update package (HTTP ${res?.status || 0}).`);
+    let res = null;
+    let lastZipError = null;
+    for (const candidateUrl of buildReleaseZipCandidates(
+      resolvedZipUrl,
+      base
+    )) {
+      try {
+        const attempt = await fetchWithTimeout(
+          fetchImpl,
+          candidateUrl,
+          { cache: "no-store" },
+          RELEASE_ZIP_TIMEOUT_MS
+        );
+        if (attempt?.ok) {
+          res = attempt;
+          break;
+        }
+        lastZipError = new Error(
+          `Failed to download update package (HTTP ${attempt?.status || 0}).`
+        );
+      } catch (err) {
+        lastZipError = err;
+      }
+    }
+    if (!res) {
+      throw (
+        lastZipError ||
+        new Error("Failed to download update package (HTTP 0).")
+      );
     }
     const zipBytes = new Uint8Array(await res.arrayBuffer());
     const applied = await applyUpdateToDirectoryHandle(dirHandle, zipBytes, {
@@ -1018,11 +1571,11 @@ export function createRuntimeDispatcher({
       remoteBuildId: remote.buildId,
     });
 
-    const resolvedZipUrl = /^https?:\/\//i.test(remote.zipUrl)
-      ? remote.zipUrl
-      : `${remote.serverBase}${remote.zipUrl.startsWith("/") ? "" : "/"}${
-          remote.zipUrl
-        }`;
+    const resolvedZipUrl = resolveReleaseZipUrl(
+      remote,
+      remote.serverBase,
+      remote.assetBase
+    );
 
     if (!newer) {
       const upToDate = await saveUpdateStatus(
@@ -1140,33 +1693,60 @@ export function createRuntimeDispatcher({
       silentNotification: true,
     });
 
-    // Pull unread cloud notifications and fire automatic desktop alerts for new items
+    // Pull unread cloud notifications with a conditional request; 304 skips
+    // the payload and any local merge.
     try {
-      const notifRes = await callSyncApi(profile.serverUrl, "/api/notifications", {
-        method: "GET",
-        token,
-        timeoutMs: 8000,
-      });
-      if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
-        const existingLocal = await getNotifications(storageArea);
-        const existingIds = new Set(existingLocal.map((n) => n.id));
-        for (const item of [...notifRes.notifications].reverse()) {
-          const cloudKey = `cloud_${item.id}`;
-          if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
-          await appendNotification(
-            {
-              id: cloudKey,
-              kind: item.kind || "info",
-              title: item.title || "LM Subs",
-              body: item.body || "",
-              cacheKey: item.cacheKey || null,
-              read: true,
-              createdAt: item.createdAt,
-            },
+      const activeProfile = syncRes?.profile || profile;
+      const notifHeaders = {};
+      if (activeProfile.notificationsEtag) {
+        notifHeaders["If-None-Match"] = activeProfile.notificationsEtag;
+      }
+      const notifRes = await callSyncApi(
+        activeProfile.serverUrl,
+        "/api/notifications",
+        {
+          method: "GET",
+          token,
+          headers: notifHeaders,
+          timeoutMs: 8000,
+        }
+      );
+      if (notifRes.notModified) {
+        if (
+          notifRes._etag &&
+          notifRes._etag !== activeProfile.notificationsEtag
+        ) {
+          await saveCloudSyncProfile(
+            { notificationsEtag: notifRes._etag },
             storageArea
           );
         }
-        await syncToolbarBadge();
+      } else {
+        if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
+          const existingLocal = await getNotifications(storageArea);
+          const existingIds = new Set(existingLocal.map((n) => n.id));
+          for (const item of [...notifRes.notifications].reverse()) {
+            const cloudKey = `cloud_${item.id}`;
+            if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
+            await appendNotification(
+              {
+                id: cloudKey,
+                kind: item.kind || "info",
+                title: item.title || "LM Subs",
+                body: item.body || "",
+                cacheKey: item.cacheKey || null,
+                read: true,
+                createdAt: item.createdAt,
+              },
+              storageArea
+            );
+          }
+          await syncToolbarBadge();
+        }
+        await saveCloudSyncProfile(
+          { notificationsEtag: notifRes._etag || "" },
+          storageArea
+        );
       }
     } catch {
       // Ignore transient offline errors during background polling
@@ -1200,6 +1780,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1226,6 +1809,9 @@ export function createRuntimeDispatcher({
           keyHints: meRes.summary?.keyHints || {},
           subtitleCount: meRes.summary?.subtitleCount || 0,
           lastSyncedAt: new Date().toISOString(),
+          pullEtag: "",
+          notificationsEtag: "",
+          pushState: null,
         },
         storageArea
       );
@@ -1253,6 +1839,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1272,6 +1861,10 @@ export function createRuntimeDispatcher({
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
 
     return runBidirectionalCloudSync();
   }
@@ -1322,6 +1915,9 @@ export function createRuntimeDispatcher({
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
         lastSyncedAt: new Date().toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -1342,6 +1938,10 @@ export function createRuntimeDispatcher({
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
 
     return runBidirectionalCloudSync();
   }
@@ -1364,11 +1964,38 @@ export function createRuntimeDispatcher({
           purgeDisabled: Boolean(msg?.purgeDisabled),
         },
       });
+      const updatedPrefs = res.syncPreferences || profile.syncPreferences;
+      const prevPushState = normalizeCloudSyncPushState(profile.pushState);
+      // A purge clears the fingerprints of the purged categories, but pending
+      // deletions stay queued until a confirmed push clears them.
+      const purgedPushState = prevPushState
+        ? {
+            ...prevPushState,
+            subtitleHashes:
+              updatedPrefs?.syncTranscripts === false
+                ? {}
+                : prevPushState.subtitleHashes || {},
+            settingsHash:
+              updatedPrefs?.syncSettings === false
+                ? ""
+                : prevPushState.settingsHash || "",
+            apiKeysHash:
+              updatedPrefs?.syncApiKeys === false
+                ? ""
+                : prevPushState.apiKeysHash || "",
+          }
+        : null;
       const updated = await saveCloudSyncProfile(
         {
-          syncPreferences: res.syncPreferences || profile.syncPreferences,
+          syncPreferences: updatedPrefs,
           keyHints: res.summary?.keyHints || {},
           subtitleCount: res.summary?.subtitleCount ?? profile.subtitleCount,
+          ...(msg?.purgeDisabled
+            ? {
+                pullEtag: "",
+                ...(purgedPushState ? { pushState: purgedPushState } : {}),
+              }
+            : {}),
         },
         storageArea
       );
@@ -1414,6 +2041,10 @@ export function createRuntimeDispatcher({
         user: null,
         keyHints: {},
         subtitleCount: 0,
+        lastSyncedAt: null,
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null,
       },
       storageArea
     );
@@ -3086,18 +3717,40 @@ export function installBackgroundAutomation(
       dispatcher(msg, {}, (res) => resolve(res));
     });
 
-  const scheduleAlarms = () => {
-    try {
-      alarmsApi?.create?.(ALARM_NAMES.UPDATE_CHECK, {
+  const alarmSpecs = [
+    [
+      ALARM_NAMES.UPDATE_CHECK,
+      {
+        delayInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
+        periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
+      },
+    ],
+    [
+      ALARM_NAMES.CLOUD_SYNC,
+      {
         delayInMinutes: 1,
-        periodInMinutes: 15,
-      });
-      alarmsApi?.create?.(ALARM_NAMES.CLOUD_SYNC, {
-        delayInMinutes: 1,
-        periodInMinutes: 5,
-      });
-    } catch {
-      // Ignore unsupported alarm environments
+        periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES,
+      },
+    ],
+  ];
+
+  const scheduleAlarms = async ({ force = false } = {}) => {
+    if (!alarmsApi?.create) return;
+    for (const [name, spec] of alarmSpecs) {
+      try {
+        // On a normal worker wake, keep an existing alarm with the right
+        // cadence so its next fire time is not reset. Startup and install pass
+        // force because Chrome can clear alarms between sessions.
+        if (!force && typeof alarmsApi.get === "function") {
+          const existing = await alarmsApi.get(name);
+          if (existing && existing.periodInMinutes === spec.periodInMinutes) {
+            continue;
+          }
+        }
+        alarmsApi.create(name, spec);
+      } catch {
+        // Ignore unsupported alarm environments
+      }
     }
   };
 
@@ -3113,7 +3766,7 @@ export function installBackgroundAutomation(
   });
 
   runtimeApi?.onStartup?.addListener?.(() => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     invoke({
       type: RUNTIME_MESSAGE.BACKGROUND_SYNC_TICK,
       includeUpdateCheck: true,
@@ -3121,7 +3774,7 @@ export function installBackgroundAutomation(
   });
 
   runtimeApi?.onInstalled?.addListener?.((details) => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     if (details?.reason === "install") {
       const nowIso = new Date().toISOString();
       const extId = runtimeApi?.id || "";

@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
+import {
+  clearWebNotificationsCache,
+  loadWebNotificationsCache,
+  saveWebNotificationsCache,
+} from "../lib/web-sync-cache.js";
 
 function formatRelativeTime(iso) {
   if (!iso) return "";
@@ -24,6 +30,7 @@ function kindBadgeLabel(kind) {
 
 export function NotificationCenter({
   token,
+  userId = "",
   localNotifications = [],
   onClearLocalNotifications,
   onMarkLocalNotificationsRead,
@@ -41,19 +48,41 @@ export function NotificationCenter({
   });
   const seenIdsRef = useRef(new Set());
   const hydratedOnceRef = useRef(false);
+  const etagRef = useRef("");
+  const notificationSeqRef = useRef(0);
 
   const fetchNotifications = useCallback(
-    async (silent = true) => {
+    async (silent = true, { force = false } = {}) => {
       if (!token) {
+        notificationSeqRef.current += 1;
         setCloudItems([]);
+        setLoading(false);
         return;
       }
+      const requestId = ++notificationSeqRef.current;
       if (!silent) setLoading(true);
       try {
-        const res = await fetch("/api/notifications", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const data = await res.json();
+        const headers = { Authorization: `Bearer ${token}` };
+        if (!force && etagRef.current) {
+          headers["If-None-Match"] = etagRef.current;
+        }
+        const res = await fetchWithTimeout(
+          fetch,
+          "/api/notifications",
+          { headers, cache: "no-store" },
+          10000
+        );
+        if (requestId !== notificationSeqRef.current) return;
+        if (res.status === 304) {
+          hydratedOnceRef.current = true;
+          return;
+        }
+        if (res.status === 401) {
+          clearWebNotificationsCache();
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (requestId !== notificationSeqRef.current) return;
         if (!res.ok || !data?.ok || !Array.isArray(data.notifications)) return;
 
         // Fire browser desktop notification if a new ready transcript arrived after initial load
@@ -82,21 +111,59 @@ export function NotificationCenter({
           seenIdsRef.current.add(item.id);
         }
         hydratedOnceRef.current = true;
+        const etag = res.headers.get("etag") || "";
+        etagRef.current = etag;
+        if (etag && userId) {
+          saveWebNotificationsCache(undefined, {
+            etag,
+            notifications: data.notifications,
+            userId,
+          });
+        } else {
+          clearWebNotificationsCache();
+        }
         setCloudItems(data.notifications);
       } catch {
         // Keep last state offline
       } finally {
-        if (!silent) setLoading(false);
+        // A silent request can take over from a superseded non-silent load, so
+        // the newest request always releases the loading state.
+        if (requestId === notificationSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [token]
+    [token, userId]
   );
 
   useEffect(() => {
     hydratedOnceRef.current = false;
     seenIdsRef.current.clear();
+    if (!token) {
+      // Invalidate in-flight authenticated requests before clearing account state.
+      notificationSeqRef.current += 1;
+      setCloudItems([]);
+      setLoading(false);
+      etagRef.current = "";
+      clearWebNotificationsCache();
+      return undefined;
+    }
+    const cached = userId ? loadWebNotificationsCache(undefined, userId) : null;
+    if (cached) {
+      setCloudItems(cached.notifications);
+      etagRef.current = cached.etag;
+      for (const item of cached.notifications) {
+        if (item?.id) seenIdsRef.current.add(item.id);
+      }
+    } else {
+      setCloudItems([]);
+      etagRef.current = "";
+    }
     fetchNotifications(false);
-  }, [fetchNotifications]);
+    return () => {
+      notificationSeqRef.current += 1;
+    };
+  }, [fetchNotifications, token, userId]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -108,7 +175,7 @@ export function NotificationCenter({
     document.addEventListener("visibilitychange", onVisChange);
     const interval = window.setInterval(() => {
       if (!document.hidden) fetchNotifications(true);
-    }, 30000);
+    }, 120000);
     return () => {
       document.removeEventListener("visibilitychange", onVisChange);
       window.clearInterval(interval);
@@ -141,28 +208,46 @@ export function NotificationCenter({
   }
 
   async function handleMarkAllRead() {
+    notificationSeqRef.current += 1;
+    setLoading(false);
     onMarkLocalNotificationsRead?.();
     setCloudItems((prev) => prev.map((n) => ({ ...n, read: true })));
     if (token) {
-      await fetch("/api/notifications/read", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      await fetchWithTimeout(
+        fetch,
+        "/api/notifications/read",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ all: true }),
         },
-        body: JSON.stringify({ all: true }),
-      }).catch(() => {});
+        10000
+      ).catch(() => {});
+      etagRef.current = "";
+      clearWebNotificationsCache();
     }
   }
 
   async function handleClearAll() {
+    notificationSeqRef.current += 1;
+    setLoading(false);
     onClearLocalNotifications?.();
     setCloudItems([]);
     if (token) {
-      await fetch("/api/notifications", {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
+      await fetchWithTimeout(
+        fetch,
+        "/api/notifications",
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        10000
+      ).catch(() => {});
+      etagRef.current = "";
+      clearWebNotificationsCache();
     }
   }
 

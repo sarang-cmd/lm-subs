@@ -570,10 +570,10 @@ export async function saveCachedSubtitles(entry, storageArea) {
     model: entry.model || "",
     failoverUsed: Boolean(entry.failoverUsed),
     cueCount: Array.isArray(entry.cues) ? entry.cues.length : 0,
-    durationSeconds: entry.durationSeconds || null,
-    extractedBytes: entry.extractedBytes || null,
-    originalBytes: entry.originalBytes || null,
-    latencyMs: entry.latencyMs || null,
+    durationSeconds: entry.durationSeconds ?? null,
+    extractedBytes: entry.extractedBytes ?? null,
+    originalBytes: entry.originalBytes ?? null,
+    latencyMs: entry.latencyMs ?? null,
     cues: Array.isArray(entry.cues) ? entry.cues : [],
     createdAt: nowIso,
   };
@@ -693,6 +693,49 @@ export function normalizeSyncPreferences(raw) {
   };
 }
 
+export function normalizeCloudSyncPushState(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const subtitleHashes = {};
+  if (
+    raw.subtitleHashes &&
+    typeof raw.subtitleHashes === "object" &&
+    !Array.isArray(raw.subtitleHashes)
+  ) {
+    for (const [cacheKey, hash] of Object.entries(raw.subtitleHashes)) {
+      if (
+        typeof cacheKey === "string" &&
+        cacheKey &&
+        typeof hash === "string" &&
+        hash
+      ) {
+        subtitleHashes[cacheKey] = hash;
+      }
+    }
+  }
+  const cleanList = (list) =>
+    Array.isArray(list)
+      ? [
+          ...new Set(
+            list
+              .filter((item) => typeof item === "string")
+              .map((item) => item.trim())
+              .filter(Boolean)
+          ),
+        ]
+      : [];
+  return {
+    initialized: Boolean(raw.initialized),
+    prefsHash: typeof raw.prefsHash === "string" ? raw.prefsHash : "",
+    settingsHash:
+      typeof raw.settingsHash === "string" ? raw.settingsHash : "",
+    apiKeysHash:
+      typeof raw.apiKeysHash === "string" ? raw.apiKeysHash : "",
+    subtitleHashes,
+    pendingDeletedProviders: cleanList(raw.pendingDeletedProviders),
+    pendingDeletedCacheKeys: cleanList(raw.pendingDeletedCacheKeys),
+  };
+}
+
 export const DEFAULT_CLOUD_SYNC_PROFILE = Object.freeze({
   serverUrl: HOSTED_CLOUD_URL,
   connected: false,
@@ -702,6 +745,9 @@ export const DEFAULT_CLOUD_SYNC_PROFILE = Object.freeze({
   keyHints: {},
   subtitleCount: 0,
   lastSyncedAt: null,
+  pullEtag: "",
+  notificationsEtag: "",
+  pushState: null,
 });
 
 export function normalizeSyncServerUrl(rawUrl) {
@@ -750,6 +796,12 @@ export async function getCloudSyncProfile(storageArea) {
         : {},
     subtitleCount: Number(saved.subtitleCount) || 0,
     lastSyncedAt: saved.lastSyncedAt || null,
+    pullEtag: typeof saved.pullEtag === "string" ? saved.pullEtag.trim() : "",
+    notificationsEtag:
+      typeof saved.notificationsEtag === "string"
+        ? saved.notificationsEtag.trim()
+        : "",
+    pushState: normalizeCloudSyncPushState(saved.pushState),
   };
 }
 
@@ -770,6 +822,17 @@ export async function saveCloudSyncProfile(partial, storageArea) {
   }
   next.serverUrl = normalizeSyncServerUrl(next.serverUrl);
   next.connected = Boolean(next.connected && next.user?.email);
+  next.pullEtag =
+    typeof next.pullEtag === "string" ? next.pullEtag.trim() : "";
+  next.notificationsEtag =
+    typeof next.notificationsEtag === "string"
+      ? next.notificationsEtag.trim()
+      : "";
+  next.pushState = normalizeCloudSyncPushState(
+    partial && Object.prototype.hasOwnProperty.call(partial, "pushState")
+      ? partial.pushState
+      : current.pushState
+  );
   await store.set({ [STORAGE_KEYS.CLOUD_SYNC_PROFILE]: next });
   return next;
 }
@@ -883,12 +946,15 @@ export async function mergeCloudSubtitlesIntoCache(cloudSubtitles, storageArea) 
         language: sub.language || prev?.language || "en",
         provider: sub.provider || prev?.provider || "neon-sync",
         model: sub.model || prev?.model || "",
-        failoverUsed: Boolean(prev?.failoverUsed),
+        failoverUsed:
+          sub.failoverUsed === undefined
+            ? Boolean(prev?.failoverUsed)
+            : Boolean(sub.failoverUsed),
         cueCount: sub.cues.length,
-        durationSeconds: prev?.durationSeconds || null,
-        extractedBytes: sub.extractedBytes || prev?.extractedBytes || null,
-        originalBytes: sub.originalBytes || prev?.originalBytes || null,
-        latencyMs: sub.latencyMs || prev?.latencyMs || null,
+        durationSeconds: prev?.durationSeconds ?? null,
+        extractedBytes: sub.extractedBytes ?? prev?.extractedBytes ?? null,
+        originalBytes: sub.originalBytes ?? prev?.originalBytes ?? null,
+        latencyMs: sub.latencyMs ?? prev?.latencyMs ?? null,
         cues: sub.cues,
         createdAt: sub.savedAt || new Date().toISOString(),
       };

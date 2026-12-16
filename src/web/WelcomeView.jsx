@@ -5,6 +5,7 @@ import { listProviderSpecs } from "../lib/providers/registry.js";
 import { BrandMark } from "./BrandMark.jsx";
 import { maskEmail } from "../lib/avatars.js";
 import { trackDownload } from "../lib/downloads.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 
 const EXT_ID_STORAGE_KEY = "lmsubs_connected_ext_id";
 const SETUP_CHANNEL_NAME = "lmsubs_setup_sync";
@@ -474,14 +475,19 @@ export function WelcomeView({
     setLinkingCloud(true);
     setCloudStatus({ kind: "", text: "Generating extension session token…" });
     try {
-      const res = await fetch("/api/auth/extension-token", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/auth/extension-token",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ label: "Welcome Setup Wizard" }),
         },
-        body: JSON.stringify({ label: "Welcome Setup Wizard" }),
-      });
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.token) {
         throw new Error(data?.error || "Could not create extension token.");
@@ -534,9 +540,12 @@ export function WelcomeView({
     }
     // Also verify on web session if not signed in
     try {
-      const meRes = await fetch("/api/auth/me", {
-        headers: { Authorization: `Bearer ${code}` },
-      });
+      const meRes = await fetchWithTimeout(
+        fetch,
+        "/api/auth/me",
+        { headers: { Authorization: `Bearer ${code}` } },
+        12000
+      );
       const meJson = await meRes.json();
       if (meRes.ok && meJson?.user) {
         onAuthenticated?.({ token: code, user: meJson.user });

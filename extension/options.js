@@ -789,7 +789,7 @@
           language: r.language || "en",
           cueCount: Number(r.cueCount || r.cues?.length || 0),
           savedBytes: byteInfo.savedBytes,
-          latencyMs: r.latencyMs || null,
+          latencyMs: r.latencyMs ?? null,
           updatedAt: r.updatedAt || r.createdAt || null
         };
       });
@@ -1565,6 +1565,31 @@
       syncSettings: typeof raw.syncSettings === "boolean" ? raw.syncSettings : DEFAULT_SYNC_PREFERENCES.syncSettings
     };
   }
+  function normalizeCloudSyncPushState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const subtitleHashes = {};
+    if (raw.subtitleHashes && typeof raw.subtitleHashes === "object" && !Array.isArray(raw.subtitleHashes)) {
+      for (const [cacheKey, hash] of Object.entries(raw.subtitleHashes)) {
+        if (typeof cacheKey === "string" && cacheKey && typeof hash === "string" && hash) {
+          subtitleHashes[cacheKey] = hash;
+        }
+      }
+    }
+    const cleanList = (list) => Array.isArray(list) ? [
+      ...new Set(
+        list.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean)
+      )
+    ] : [];
+    return {
+      initialized: Boolean(raw.initialized),
+      prefsHash: typeof raw.prefsHash === "string" ? raw.prefsHash : "",
+      settingsHash: typeof raw.settingsHash === "string" ? raw.settingsHash : "",
+      apiKeysHash: typeof raw.apiKeysHash === "string" ? raw.apiKeysHash : "",
+      subtitleHashes,
+      pendingDeletedProviders: cleanList(raw.pendingDeletedProviders),
+      pendingDeletedCacheKeys: cleanList(raw.pendingDeletedCacheKeys)
+    };
+  }
   var DEFAULT_CLOUD_SYNC_PROFILE = Object.freeze({
     serverUrl: HOSTED_CLOUD_URL,
     connected: false,
@@ -1573,7 +1598,10 @@
     user: null,
     keyHints: {},
     subtitleCount: 0,
-    lastSyncedAt: null
+    lastSyncedAt: null,
+    pullEtag: "",
+    notificationsEtag: "",
+    pushState: null
   });
   function normalizeSyncServerUrl(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl.trim()) {
@@ -1613,7 +1641,10 @@
       } : null,
       keyHints: saved.keyHints && typeof saved.keyHints === "object" ? { ...saved.keyHints } : {},
       subtitleCount: Number(saved.subtitleCount) || 0,
-      lastSyncedAt: saved.lastSyncedAt || null
+      lastSyncedAt: saved.lastSyncedAt || null,
+      pullEtag: typeof saved.pullEtag === "string" ? saved.pullEtag.trim() : "",
+      notificationsEtag: typeof saved.notificationsEtag === "string" ? saved.notificationsEtag.trim() : "",
+      pushState: normalizeCloudSyncPushState(saved.pushState)
     };
   }
   async function getNotifications(storageArea) {

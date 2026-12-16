@@ -416,15 +416,29 @@ them means:
 
 1. Bump the version in three places that must agree: `package.json`,
    `extension/manifest.json`, and `LATEST_NOTES_VERSION` in
-   `src/lib/release-notes.js` alongside a new notes entry.
+   `src/lib/release-notes.js` alongside a new notes entry. The manifest version
+   is the source for the packaged release metadata, and a test checks that the
+   manifest, package, and `docs/releases/latest.json` versions match.
 2. `npm run zip`, which rebuilds the extension bundles, repackages
    `docs/releases/lm-subs-v0.2.9.zip` and `lm-subs-latest.zip`, and rewrites
-   `docs/releases/latest.json` with the new sha256 the extension checks for
-   updates.
+   `docs/releases/latest.json` from `extension/manifest.json` with the same
+   version, new build ID, and ZIP SHA-256 the extension checks for updates.
 3. `npm test`, then push, open a PR, and merge.
 4. Create the GitHub release and attach the zip by dragging it onto the release
    page. Command line asset upload is unreliable, so the release page on GitHub
-   is the dependable path.
+   is the dependable path. Keep `docs/releases/latest.json` on `main` current:
+   the extension reads `docs/releases/latest.json` from GitHub raw first, then
+   falls back to the Vercel release endpoints.
+
+Update checks run on browser start (`runtime.onStartup`), on install or update
+(`runtime.onInstalled`), and then every 5 days through the update-check alarm.
+Chrome auto-updates installs that came from the Chrome Web Store, so those
+users do not depend on this check. Version checks read only release metadata.
+For manually loaded unpacked copies that linked a folder, the updater can
+download the release ZIP, verify its SHA-256 checksum, and write its bundled
+files into that linked folder. Web Store installs update through Chrome and do
+not use that linked-folder path. An offline check fails quietly and retries on
+the next start or alarm.
 
 ### 8. Optional, when you have time
 

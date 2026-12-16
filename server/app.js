@@ -118,6 +118,69 @@ function sanitizeRelativeRedirect(raw) {
   return s.slice(0, 240);
 }
 
+function stableEtagValue(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableEtagValue).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableEtagValue(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * Builds a per-user weak ETag from row counts and latest update timestamps.
+ * The namespace and user id make tags for different accounts or endpoints
+ * distinct even when their counts and timestamps match.
+ */
+export function buildWeakEtag(namespace, parts) {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${namespace}:${stableEtagValue(parts)}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `W/"${digest}"`;
+}
+
+function normalizeEtagValue(tag) {
+  return String(tag || "")
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"|"$/g, "");
+}
+
+/** Weak comparison against every tag in an If-None-Match header. */
+export function ifNoneMatchMatches(headerValue, etag) {
+  if (!headerValue || !etag) return false;
+  const target = normalizeEtagValue(etag);
+  return String(headerValue)
+    .split(",")
+    .map((part) => part.trim())
+    .some((candidate) => {
+      if (!candidate) return false;
+      if (candidate === "*") return true;
+      return normalizeEtagValue(candidate) === target;
+    });
+}
+
+function fingerprintText(value) {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function nullableNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const PRIVATE_REVALIDATE_HEADERS = Object.freeze({
+  "Cache-Control": "private, no-cache",
+  Vary: "Authorization",
+});
+
 export function createSyncApp({
   dbPromise = null,
   encryptionSecret = "",
@@ -421,10 +484,20 @@ export function createSyncApp({
     cors({
       origin: (origin) => origin || "*",
       allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowHeaders: ["Content-Type", "Authorization", "If-None-Match"],
+      exposeHeaders: ["ETag"],
       maxAge: 86400,
     })
   );
+
+  // Every authenticated route stays out of shared caches unless the route
+  // explicitly opts into public caching (version, public metrics).
+  app.use("/api/*", async (c, next) => {
+    await next();
+    if (c.res && !c.res.headers.has("Cache-Control")) {
+      c.res.headers.set("Cache-Control", "private, no-store");
+    }
+  });
 
   app.get("/api/version", (c) => {
     let meta = {
@@ -447,7 +520,7 @@ export function createSyncApp({
     } catch {
       // Keep fallback metadata
     }
-    c.header("Cache-Control", "no-store, max-age=0");
+    c.header("Cache-Control", "public, s-maxage=300, stale-while-revalidate=3600");
     return c.json({ ok: true, ...meta });
   });
 
@@ -1045,7 +1118,11 @@ export function createSyncApp({
        VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
        ON CONFLICT (user_id) DO UPDATE
          SET sync_prefs_json = EXCLUDED.sync_prefs_json,
-             updated_at = NOW()`,
+             updated_at = CASE
+               WHEN lmsubs_user_settings.sync_prefs_json IS DISTINCT FROM EXCLUDED.sync_prefs_json
+               THEN NOW()
+               ELSE lmsubs_user_settings.updated_at
+             END`,
       [user.id, JSON.stringify(nextPrefs)]
     );
 
@@ -1062,7 +1139,13 @@ export function createSyncApp({
       }
       if (!nextPrefs.syncSettings) {
         await db.query(
-          "UPDATE lmsubs_user_settings SET settings_json = '{}'::jsonb WHERE user_id = $1",
+          `UPDATE lmsubs_user_settings
+           SET settings_json = '{}'::jsonb,
+               updated_at = CASE
+                 WHEN settings_json IS DISTINCT FROM '{}'::jsonb THEN NOW()
+                 ELSE updated_at
+               END
+           WHERE user_id = $1`,
           [user.id]
         );
       }
@@ -1081,31 +1164,108 @@ export function createSyncApp({
 
     const includeSecrets = c.req.query("includeSecrets") === "1";
 
-    const [settingsRes, keysRes, subsRes] = await Promise.all([
-      db.query(
-        `SELECT settings_json, sync_prefs_json, updated_at
-         FROM lmsubs_user_settings
-         WHERE user_id = $1`,
+    // The fingerprint uses row counts and latest updated_at values. Account
+    // fields returned in the response are also part of the tag, because a name
+    // or avatar change must invalidate the cached payload.
+    const readFingerprint = async () => {
+      const fingerprintRes = await db.query(
+        `SELECT
+           (SELECT COUNT(*)::int FROM lmsubs_subtitles WHERE user_id = $1) AS subtitle_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_subtitles WHERE user_id = $1) AS subtitles_latest,
+           (SELECT COUNT(*)::int FROM lmsubs_user_api_keys WHERE user_id = $1) AS key_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_user_api_keys WHERE user_id = $1) AS keys_latest,
+           (SELECT COUNT(*)::int FROM lmsubs_user_settings WHERE user_id = $1) AS settings_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_user_settings WHERE user_id = $1) AS settings_latest`,
         [user.id]
-      ),
-      db.query(
-        `SELECT provider_id, ciphertext_b64, iv_b64, tag_b64, key_hint, updated_at
-         FROM lmsubs_user_api_keys
-         WHERE user_id = $1
-         ORDER BY provider_id ASC`,
-        [user.id]
-      ),
-      db.query(
-        `SELECT cache_key, artifact_id, notebook_id, media_token, title, language,
-                provider, model, cue_count, spoken_seconds, original_bytes, extracted_bytes,
-                latency_ms, failover_used, cues_json, updated_at
-         FROM lmsubs_subtitles
-         WHERE user_id = $1
-         ORDER BY updated_at DESC
-         LIMIT 60`,
-        [user.id]
-      ),
-    ]);
+      );
+      const row = fingerprintRes.rows[0] || {};
+      return {
+        subtitleCount: Number(row.subtitle_count) || 0,
+        subtitlesLatest: fingerprintText(row.subtitles_latest),
+        keyCount: Number(row.key_count) || 0,
+        keysLatest: fingerprintText(row.keys_latest),
+        settingsCount: Number(row.settings_count) || 0,
+        settingsLatest: fingerprintText(row.settings_latest),
+      };
+    };
+    const accountFields = {
+      accountEmail: user.email || "",
+      accountName: user.name || "",
+      accountAvatarUrl: user.avatarUrl || "",
+      accountAuthProvider: user.authProvider || "email",
+      accountIsAdmin: isAdminUser(user) ? "1" : "0",
+    };
+    const makeSyncPullEtag = (fingerprint) =>
+      buildWeakEtag("sync-pull", {
+        userId: user.id,
+        ...accountFields,
+        includeSecrets: includeSecrets ? "1" : "0",
+        ...fingerprint,
+      });
+    const readPullPayload = () =>
+      Promise.all([
+        db.query(
+          `SELECT settings_json, sync_prefs_json, updated_at
+           FROM lmsubs_user_settings
+           WHERE user_id = $1`,
+          [user.id]
+        ),
+        db.query(
+          `SELECT provider_id, ciphertext_b64, iv_b64, tag_b64, key_hint, updated_at
+           FROM lmsubs_user_api_keys
+           WHERE user_id = $1
+           ORDER BY provider_id ASC`,
+          [user.id]
+        ),
+        db.query(
+          `SELECT cache_key, artifact_id, notebook_id, media_token, title, language,
+                  provider, model, cue_count, spoken_seconds, original_bytes, extracted_bytes,
+                  latency_ms, failover_used, cues_json, updated_at
+           FROM lmsubs_subtitles
+           WHERE user_id = $1
+           ORDER BY updated_at DESC
+           LIMIT 60`,
+          [user.id]
+        ),
+      ]);
+    let fingerprint = await readFingerprint();
+    let etag = makeSyncPullEtag(fingerprint);
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
+      });
+    }
+
+    // Re-read the fingerprint after the payload. When a write lands between
+    // the two reads, retry so the returned body and its ETag match one state.
+    let settingsRes;
+    let keysRes;
+    let subsRes;
+    let stableSnapshot = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      [settingsRes, keysRes, subsRes] = await readPullPayload();
+      const afterFingerprint = await readFingerprint();
+      if (
+        stableEtagValue(afterFingerprint) === stableEtagValue(fingerprint)
+      ) {
+        stableSnapshot = true;
+        break;
+      }
+      fingerprint = afterFingerprint;
+      etag = makeSyncPullEtag(fingerprint);
+    }
+    if (!stableSnapshot) {
+      // Under continuous writes, force the next request to fetch a fresh body.
+      etag = buildWeakEtag("sync-pull-shifting", {
+        userId: user.id,
+        includeSecrets: includeSecrets ? "1" : "0",
+        nonce: crypto.randomUUID(),
+      });
+    }
 
     const syncPreferences = normalizeSyncPreferences(
       settingsRes.rows[0]?.sync_prefs_json
@@ -1148,10 +1308,10 @@ export function createSyncApp({
           provider: r.provider,
           model: r.model,
           cueCount: Number(r.cue_count) || 0,
-          spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-          originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-          extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-          latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+          spokenSeconds: nullableNumber(r.spoken_seconds),
+          originalBytes: nullableNumber(r.original_bytes),
+          extractedBytes: nullableNumber(r.extracted_bytes),
+          latencyMs: nullableNumber(r.latency_ms),
           failoverUsed: Boolean(r.failover_used),
           cues: Array.isArray(r.cues_json) ? r.cues_json : [],
           savedAt: r.updated_at,
@@ -1165,6 +1325,10 @@ export function createSyncApp({
       Object.keys(rawSettings).length > 0
         ? rawSettings
         : null;
+
+    c.header("ETag", etag);
+    c.header("Cache-Control", PRIVATE_REVALIDATE_HEADERS["Cache-Control"]);
+    c.header("Vary", PRIVATE_REVALIDATE_HEADERS.Vary);
 
     return c.json({
       ok: true,
@@ -1212,7 +1376,11 @@ export function createSyncApp({
          VALUES ($1, '{}'::jsonb, $2::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE
            SET sync_prefs_json = EXCLUDED.sync_prefs_json,
-               updated_at = NOW()`,
+               updated_at = CASE
+                 WHEN lmsubs_user_settings.sync_prefs_json IS DISTINCT FROM EXCLUDED.sync_prefs_json
+                 THEN NOW()
+                 ELSE lmsubs_user_settings.updated_at
+               END`,
         [user.id, JSON.stringify(syncPreferences)]
       );
     }
@@ -1230,7 +1398,11 @@ export function createSyncApp({
          VALUES ($1, $2::jsonb, $3::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE
            SET settings_json = EXCLUDED.settings_json,
-               updated_at = NOW()`,
+               updated_at = CASE
+                 WHEN lmsubs_user_settings.settings_json IS DISTINCT FROM EXCLUDED.settings_json
+                 THEN NOW()
+                 ELSE lmsubs_user_settings.updated_at
+               END`,
         [user.id, JSON.stringify(cleanSettings), JSON.stringify(syncPreferences)]
       );
     }
@@ -1257,6 +1429,33 @@ export function createSyncApp({
         const trimmedKey = typeof rawKey === "string" ? rawKey.trim() : "";
         if (!trimmedKey) continue;
 
+        // Re-encrypting with a random IV would change the ciphertext every time.
+        // Skip the write when the stored key already decrypts to the same value
+        // so repeated pushes keep updated_at and the sync ETag stable.
+        const existingKeyRes = await db.query(
+          `SELECT ciphertext_b64, iv_b64, tag_b64
+           FROM lmsubs_user_api_keys
+           WHERE user_id = $1 AND provider_id = $2
+           LIMIT 1`,
+          [user.id, providerId.trim()]
+        );
+        if (existingKeyRes.rows[0]) {
+          try {
+            const existingPlain = decryptApiKeyForUser(
+              user.id,
+              {
+                ciphertextB64: existingKeyRes.rows[0].ciphertext_b64,
+                ivB64: existingKeyRes.rows[0].iv_b64,
+                tagB64: existingKeyRes.rows[0].tag_b64,
+              },
+              encryptionSecret
+            );
+            if (existingPlain === trimmedKey) continue;
+          } catch {
+            // Replace undecryptable legacy keys below
+          }
+        }
+
         const enc = encryptApiKeyForUser(user.id, trimmedKey, encryptionSecret);
         await db.query(
           `INSERT INTO lmsubs_user_api_keys
@@ -1267,7 +1466,12 @@ export function createSyncApp({
                  iv_b64 = EXCLUDED.iv_b64,
                  tag_b64 = EXCLUDED.tag_b64,
                  key_hint = EXCLUDED.key_hint,
-                 updated_at = NOW()`,
+                 updated_at = CASE
+                   WHEN lmsubs_user_api_keys.ciphertext_b64 IS DISTINCT FROM EXCLUDED.ciphertext_b64
+                     OR lmsubs_user_api_keys.key_hint IS DISTINCT FROM EXCLUDED.key_hint
+                   THEN NOW()
+                   ELSE lmsubs_user_api_keys.updated_at
+                 END`,
           [
             user.id,
             providerId.trim(),
@@ -1348,9 +1552,20 @@ export function createSyncApp({
                  failover_used = EXCLUDED.failover_used,
                  cues_json = EXCLUDED.cues_json,
                  updated_at = CASE
-                   WHEN lmsubs_subtitles.cues_json IS DISTINCT FROM EXCLUDED.cues_json
+                   WHEN lmsubs_subtitles.artifact_id IS DISTINCT FROM COALESCE(EXCLUDED.artifact_id, lmsubs_subtitles.artifact_id)
+                     OR lmsubs_subtitles.notebook_id IS DISTINCT FROM COALESCE(EXCLUDED.notebook_id, lmsubs_subtitles.notebook_id)
+                     OR lmsubs_subtitles.media_token IS DISTINCT FROM COALESCE(EXCLUDED.media_token, lmsubs_subtitles.media_token)
                      OR lmsubs_subtitles.title IS DISTINCT FROM EXCLUDED.title
                      OR lmsubs_subtitles.language IS DISTINCT FROM EXCLUDED.language
+                     OR lmsubs_subtitles.provider IS DISTINCT FROM EXCLUDED.provider
+                     OR lmsubs_subtitles.model IS DISTINCT FROM EXCLUDED.model
+                     OR lmsubs_subtitles.cue_count IS DISTINCT FROM EXCLUDED.cue_count
+                     OR lmsubs_subtitles.spoken_seconds IS DISTINCT FROM EXCLUDED.spoken_seconds
+                     OR lmsubs_subtitles.original_bytes IS DISTINCT FROM EXCLUDED.original_bytes
+                     OR lmsubs_subtitles.extracted_bytes IS DISTINCT FROM EXCLUDED.extracted_bytes
+                     OR lmsubs_subtitles.latency_ms IS DISTINCT FROM EXCLUDED.latency_ms
+                     OR lmsubs_subtitles.failover_used IS DISTINCT FROM EXCLUDED.failover_used
+                     OR lmsubs_subtitles.cues_json IS DISTINCT FROM EXCLUDED.cues_json
                    THEN NOW()
                    ELSE lmsubs_subtitles.updated_at
                  END`,
@@ -1474,10 +1689,10 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-        originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
+        originalBytes: nullableNumber(r.original_bytes),
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
         cues: Array.isArray(r.cues_json) ? r.cues_json : [],
         savedAt: r.updated_at,
@@ -1577,7 +1792,7 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
         cues: Array.isArray(r.cues_json) ? r.cues_json : normalizedCues,
         savedAt: r.updated_at,
       },
@@ -1592,11 +1807,13 @@ export function createSyncApp({
       return c.json({ ok: false, error: "Unauthorized" }, 401);
     }
 
+    // Read the rows once and derive the ETag from the exact response payload,
+    // so a concurrent write cannot pair a body with the wrong validator.
     const res = await db.query(
       `SELECT id, kind, title, body, cache_key, is_read, created_at
        FROM lmsubs_notifications
        WHERE user_id = $1
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 50`,
       [user.id]
     );
@@ -1608,9 +1825,27 @@ export function createSyncApp({
       body: r.body,
       cacheKey: r.cache_key,
       read: Boolean(r.is_read),
-      createdAt: r.created_at,
+      createdAt:
+        r.created_at instanceof Date
+          ? r.created_at.toISOString()
+          : String(r.created_at || ""),
     }));
     const unreadCount = notifications.filter((n) => !n.read).length;
+    const etag = buildWeakEtag("notifications", {
+      userId: user.id,
+      unreadCount,
+      notifications,
+    });
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
+      });
+    }
+
+    c.header("ETag", etag);
+    c.header("Cache-Control", PRIVATE_REVALIDATE_HEADERS["Cache-Control"]);
+    c.header("Vary", PRIVATE_REVALIDATE_HEADERS.Vary);
 
     return c.json({
       ok: true,
@@ -1759,7 +1994,7 @@ export function createSyncApp({
       provider: r.provider,
       model: r.model,
       cueCount: Number(r.cue_count) || 0,
-      spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
+      spokenSeconds: nullableNumber(r.spoken_seconds),
       cues: Array.isArray(r.cues_json) ? r.cues_json : [],
       savedAt: r.updated_at,
     }));
@@ -1861,8 +2096,14 @@ export function createSyncApp({
 
     for (const r of subs) {
       const cues = Array.isArray(r.cues_json) ? r.cues_json : [];
-      const cueCount = Number(r.cue_count) || cues.length;
-      const spokenSec = Number(r.spoken_seconds) || estimateSpokenSeconds(cues);
+      const cueCount =
+        r.cue_count === null || r.cue_count === undefined
+          ? cues.length
+          : Number(r.cue_count) || 0;
+      const spokenSec =
+        r.spoken_seconds === null || r.spoken_seconds === undefined
+          ? estimateSpokenSeconds(cues)
+          : Number(r.spoken_seconds) || 0;
       const byteStats = resolveAvoidedVideoBytes({
         originalBytes: Number(r.original_bytes) || 0,
         extractedBytes: Number(r.extracted_bytes) || 0,
@@ -1972,8 +2213,8 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
       })),
       recentTranscripts: subs.slice(0, 15).map((r) => ({
@@ -1983,10 +2224,10 @@ export function createSyncApp({
         provider: r.provider,
         model: r.model,
         cueCount: Number(r.cue_count) || 0,
-        spokenSeconds: r.spoken_seconds ? Number(r.spoken_seconds) : null,
-        originalBytes: r.original_bytes ? Number(r.original_bytes) : null,
-        extractedBytes: r.extracted_bytes ? Number(r.extracted_bytes) : null,
-        latencyMs: r.latency_ms ? Number(r.latency_ms) : null,
+        spokenSeconds: nullableNumber(r.spoken_seconds),
+        originalBytes: nullableNumber(r.original_bytes),
+        extractedBytes: nullableNumber(r.extracted_bytes),
+        latencyMs: nullableNumber(r.latency_ms),
         failoverUsed: Boolean(r.failover_used),
         savedAt: r.updated_at,
       })),

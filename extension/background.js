@@ -1657,6 +1657,56 @@ function resolveSubtitleCacheKey({ artifactId, mediaToken, mediaUrl } = {}) {
   return null;
 }
 
+// src/lib/fetch-timeout.js
+function createTimeoutError(timeoutMs) {
+  const err = new Error(`Request timed out after ${timeoutMs}ms`);
+  err.code = "ETIMEDOUT";
+  return err;
+}
+async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = 15e3) {
+  const doFetch = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+  if (typeof doFetch !== "function") {
+    throw new Error("No fetch implementation available.");
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  const requestPromise = Promise.resolve().then(
+    () => doFetch(url, {
+      ...init,
+      ...controller ? { signal: controller.signal } : {}
+    })
+  );
+  if (!(timeoutMs > 0) || typeof setTimeout !== "function") {
+    return requestPromise;
+  }
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        controller?.abort();
+      } catch {
+      }
+      reject(createTimeoutError(timeoutMs));
+    }, timeoutMs);
+  });
+  try {
+    const res = await Promise.race([requestPromise, timeoutPromise]);
+    if (res && typeof res.arrayBuffer === "function" && res.body != null && res.status !== 204 && res.status !== 205 && res.status !== 304) {
+      const body = await Promise.race([res.arrayBuffer(), timeoutPromise]);
+      const headers = new Headers(res.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers
+      });
+    }
+    return res;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // src/lib/subtitles.js
 var HALLUCINATION_PATTERNS = [
   /^thank(?:s| you)(?: very much| so much)? for watching[.!]*$/i,
@@ -3734,10 +3784,10 @@ async function saveCachedSubtitles(entry, storageArea) {
     model: entry.model || "",
     failoverUsed: Boolean(entry.failoverUsed),
     cueCount: Array.isArray(entry.cues) ? entry.cues.length : 0,
-    durationSeconds: entry.durationSeconds || null,
-    extractedBytes: entry.extractedBytes || null,
-    originalBytes: entry.originalBytes || null,
-    latencyMs: entry.latencyMs || null,
+    durationSeconds: entry.durationSeconds ?? null,
+    extractedBytes: entry.extractedBytes ?? null,
+    originalBytes: entry.originalBytes ?? null,
+    latencyMs: entry.latencyMs ?? null,
     cues: Array.isArray(entry.cues) ? entry.cues : [],
     createdAt: nowIso
   };
@@ -3811,6 +3861,31 @@ function normalizeSyncPreferences(raw) {
     syncSettings: typeof raw.syncSettings === "boolean" ? raw.syncSettings : DEFAULT_SYNC_PREFERENCES.syncSettings
   };
 }
+function normalizeCloudSyncPushState(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const subtitleHashes = {};
+  if (raw.subtitleHashes && typeof raw.subtitleHashes === "object" && !Array.isArray(raw.subtitleHashes)) {
+    for (const [cacheKey, hash] of Object.entries(raw.subtitleHashes)) {
+      if (typeof cacheKey === "string" && cacheKey && typeof hash === "string" && hash) {
+        subtitleHashes[cacheKey] = hash;
+      }
+    }
+  }
+  const cleanList = (list) => Array.isArray(list) ? [
+    ...new Set(
+      list.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean)
+    )
+  ] : [];
+  return {
+    initialized: Boolean(raw.initialized),
+    prefsHash: typeof raw.prefsHash === "string" ? raw.prefsHash : "",
+    settingsHash: typeof raw.settingsHash === "string" ? raw.settingsHash : "",
+    apiKeysHash: typeof raw.apiKeysHash === "string" ? raw.apiKeysHash : "",
+    subtitleHashes,
+    pendingDeletedProviders: cleanList(raw.pendingDeletedProviders),
+    pendingDeletedCacheKeys: cleanList(raw.pendingDeletedCacheKeys)
+  };
+}
 var DEFAULT_CLOUD_SYNC_PROFILE = Object.freeze({
   serverUrl: HOSTED_CLOUD_URL,
   connected: false,
@@ -3819,7 +3894,10 @@ var DEFAULT_CLOUD_SYNC_PROFILE = Object.freeze({
   user: null,
   keyHints: {},
   subtitleCount: 0,
-  lastSyncedAt: null
+  lastSyncedAt: null,
+  pullEtag: "",
+  notificationsEtag: "",
+  pushState: null
 });
 function normalizeSyncServerUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) {
@@ -3859,7 +3937,10 @@ async function getCloudSyncProfile(storageArea) {
     } : null,
     keyHints: saved.keyHints && typeof saved.keyHints === "object" ? { ...saved.keyHints } : {},
     subtitleCount: Number(saved.subtitleCount) || 0,
-    lastSyncedAt: saved.lastSyncedAt || null
+    lastSyncedAt: saved.lastSyncedAt || null,
+    pullEtag: typeof saved.pullEtag === "string" ? saved.pullEtag.trim() : "",
+    notificationsEtag: typeof saved.notificationsEtag === "string" ? saved.notificationsEtag.trim() : "",
+    pushState: normalizeCloudSyncPushState(saved.pushState)
   };
 }
 async function saveCloudSyncProfile(partial, storageArea) {
@@ -3879,6 +3960,11 @@ async function saveCloudSyncProfile(partial, storageArea) {
   }
   next.serverUrl = normalizeSyncServerUrl(next.serverUrl);
   next.connected = Boolean(next.connected && next.user?.email);
+  next.pullEtag = typeof next.pullEtag === "string" ? next.pullEtag.trim() : "";
+  next.notificationsEtag = typeof next.notificationsEtag === "string" ? next.notificationsEtag.trim() : "";
+  next.pushState = normalizeCloudSyncPushState(
+    partial && Object.prototype.hasOwnProperty.call(partial, "pushState") ? partial.pushState : current.pushState
+  );
   await store.set({ [STORAGE_KEYS.CLOUD_SYNC_PROFILE]: next });
   return next;
 }
@@ -3960,12 +4046,12 @@ async function mergeCloudSubtitlesIntoCache(cloudSubtitles, storageArea) {
         language: sub.language || prev?.language || "en",
         provider: sub.provider || prev?.provider || "neon-sync",
         model: sub.model || prev?.model || "",
-        failoverUsed: Boolean(prev?.failoverUsed),
+        failoverUsed: sub.failoverUsed === void 0 ? Boolean(prev?.failoverUsed) : Boolean(sub.failoverUsed),
         cueCount: sub.cues.length,
-        durationSeconds: prev?.durationSeconds || null,
-        extractedBytes: sub.extractedBytes || prev?.extractedBytes || null,
-        originalBytes: sub.originalBytes || prev?.originalBytes || null,
-        latencyMs: sub.latencyMs || prev?.latencyMs || null,
+        durationSeconds: prev?.durationSeconds ?? null,
+        extractedBytes: sub.extractedBytes ?? prev?.extractedBytes ?? null,
+        originalBytes: sub.originalBytes ?? prev?.originalBytes ?? null,
+        latencyMs: sub.latencyMs ?? prev?.latencyMs ?? null,
         cues: sub.cues,
         createdAt: sub.savedAt || (/* @__PURE__ */ new Date()).toISOString()
       };
@@ -4597,6 +4683,210 @@ var MAX_SINGLE_M4A_FOR_ALL_PROVIDERS = 22 * 1024 * 1024;
 var MAX_SAFE_IPC_DECODE_BYTES = 38 * 1024 * 1024;
 var RANGE_EXTRACTION_THRESHOLD_BYTES = 3 * 1024 * 1024;
 var MEDIA_HEADER_TIMEOUT_MS = 4500;
+var GITHUB_REPO_SLUG = "sarang-cmd/lm-subs";
+var GITHUB_RAW_MAIN_BASE = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/main`;
+var GITHUB_RAW_DOCS_BASE = `${GITHUB_RAW_MAIN_BASE}/docs`;
+var GITHUB_RAW_RELEASE_META_URL = `${GITHUB_RAW_DOCS_BASE}/releases/latest.json`;
+var GITHUB_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO_SLUG}/releases/latest`;
+var CLOUD_SYNC_PERIOD_MINUTES = 30;
+var UPDATE_CHECK_PERIOD_MINUTES = 5 * 24 * 60;
+var RELEASE_META_TIMEOUT_MS = 4e3;
+var RELEASE_ZIP_TIMEOUT_MS = 3e4;
+var LOCAL_META_TIMEOUT_MS = 2e3;
+function canonicalizeSyncValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeSyncValue);
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      const item = value[key];
+      if (item !== void 0) out[key] = canonicalizeSyncValue(item);
+    }
+    return out;
+  }
+  return value;
+}
+function hashSyncPayload(value) {
+  const text = JSON.stringify(canonicalizeSyncValue(value));
+  let h1 = 3735928559 ^ text.length;
+  let h2 = 1103547991 ^ text.length;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+  h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+  return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
+function resolveReleaseZipUrl(meta, serverBase, assetBase = "") {
+  const raw = String(meta?.zipUrl || "/releases/lm-subs-latest.zip");
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const suffix = raw.startsWith("/") ? raw : `/${raw}`;
+  if (assetBase) return `${assetBase.replace(/\/+$/, "")}${suffix}`;
+  return `${String(serverBase || HOSTED_CLOUD_URL).replace(/\/+$/, "")}${suffix}`;
+}
+function buildReleaseZipCandidates(primaryUrl, serverBase) {
+  const candidates = [];
+  const add = (url) => {
+    if (url && !candidates.includes(url)) candidates.push(url);
+  };
+  add(primaryUrl);
+  let filename = "lm-subs-latest.zip";
+  try {
+    const parsed = new URL(primaryUrl);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const releaseIndex = parts.lastIndexOf("releases");
+    if (releaseIndex >= 0 && parts[releaseIndex + 1]) {
+      filename = parts[releaseIndex + 1];
+    }
+  } catch {
+  }
+  if (serverBase) add(`${serverBase.replace(/\/+$/, "")}/releases/${filename}`);
+  add(`${GITHUB_RAW_DOCS_BASE}/releases/${filename}`);
+  return candidates;
+}
+function compactSubtitleForSync(sub) {
+  return {
+    cacheKey: String(sub.cacheKey),
+    artifactId: sub.artifactId || null,
+    notebookId: sub.notebookId || null,
+    mediaToken: sub.mediaToken || null,
+    title: sub.title || "Video Overview",
+    language: sub.language || "en",
+    provider: sub.provider || null,
+    model: sub.model || null,
+    originalBytes: sub.originalBytes ?? null,
+    extractedBytes: sub.extractedBytes ?? null,
+    latencyMs: sub.latencyMs ?? null,
+    failoverUsed: Boolean(sub.failoverUsed),
+    cues: Array.isArray(sub.cues) ? sub.cues : []
+  };
+}
+function planCloudSyncPush({
+  profile,
+  syncPrefs,
+  localSettings = {},
+  localKeys = {},
+  localSubtitles = [],
+  deletedProviders = [],
+  deletedCacheKeys = []
+} = {}) {
+  const prev = profile?.pushState || null;
+  const prevHashes = prev?.subtitleHashes || {};
+  const cleanList = (list) => [
+    ...new Set(
+      (Array.isArray(list) ? list : []).filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean)
+    )
+  ];
+  const pendingDeletedProviders = cleanList([
+    ...Array.isArray(prev?.pendingDeletedProviders) ? prev.pendingDeletedProviders : [],
+    ...deletedProviders
+  ]);
+  const pendingDeletedCacheKeys = cleanList([
+    ...Array.isArray(prev?.pendingDeletedCacheKeys) ? prev.pendingDeletedCacheKeys : [],
+    ...deletedCacheKeys
+  ]);
+  const firstSync = !prev?.initialized;
+  const prefsHash = hashSyncPayload(syncPrefs);
+  const settingsHash = hashSyncPayload(localSettings || {});
+  const apiKeysHash = hashSyncPayload(localKeys || {});
+  const subtitleEntries = (Array.isArray(localSubtitles) ? localSubtitles : []).slice(0, 60).filter(
+    (sub) => sub?.cacheKey && Array.isArray(sub.cues) && sub.cues.length > 0
+  ).map((sub) => compactSubtitleForSync(sub)).map((payload) => ({
+    cacheKey: payload.cacheKey,
+    hash: hashSyncPayload(payload),
+    payload
+  }));
+  const prefsChanged = firstSync || prev.prefsHash !== prefsHash;
+  const settingsChanged = syncPrefs.syncSettings && (firstSync || prev.settingsHash !== settingsHash);
+  const apiKeysChanged = syncPrefs.syncApiKeys && (firstSync || prev.apiKeysHash !== apiKeysHash);
+  const changedSubtitles = syncPrefs.syncTranscripts ? (firstSync ? subtitleEntries : subtitleEntries.filter(
+    (entry) => prevHashes[entry.cacheKey] !== entry.hash
+  )).map((entry) => entry.payload) : [];
+  const hasDeletions = pendingDeletedProviders.length > 0 || pendingDeletedCacheKeys.length > 0;
+  const shouldPush = firstSync || prefsChanged || settingsChanged || apiKeysChanged || changedSubtitles.length > 0 || hasDeletions;
+  const body = shouldPush ? {
+    ...prefsChanged ? { syncPreferences: syncPrefs } : {},
+    ...settingsChanged ? { settings: localSettings || {} } : {},
+    ...apiKeysChanged ? { apiKeys: localKeys || {} } : {},
+    ...pendingDeletedProviders.length > 0 ? { deletedProviders: pendingDeletedProviders } : {},
+    ...pendingDeletedCacheKeys.length > 0 ? { deletedCacheKeys: pendingDeletedCacheKeys } : {},
+    ...changedSubtitles.length > 0 ? { subtitles: changedSubtitles } : {}
+  } : null;
+  const subtitleHashes = syncPrefs.syncTranscripts ? Object.fromEntries(
+    subtitleEntries.map((entry) => [entry.cacheKey, entry.hash])
+  ) : { ...prevHashes };
+  const nextPushState = shouldPush ? {
+    initialized: true,
+    prefsHash,
+    settingsHash: syncPrefs.syncSettings ? settingsHash : prev?.settingsHash || "",
+    apiKeysHash: syncPrefs.syncApiKeys ? apiKeysHash : prev?.apiKeysHash || "",
+    subtitleHashes,
+    pendingDeletedProviders: [],
+    pendingDeletedCacheKeys: []
+  } : prev;
+  return {
+    shouldPush,
+    body,
+    firstSync,
+    changedSubtitleCount: changedSubtitles.length,
+    nextPushState
+  };
+}
+function refreshCloudSyncPushState(prevState, {
+  syncPrefs = {},
+  localSettings = {},
+  localKeys = {},
+  localSubtitles = [],
+  pulledSubtitles = []
+} = {}) {
+  const base = normalizeCloudSyncPushState(prevState) || {
+    initialized: false,
+    prefsHash: "",
+    settingsHash: "",
+    apiKeysHash: "",
+    subtitleHashes: {},
+    pendingDeletedProviders: [],
+    pendingDeletedCacheKeys: []
+  };
+  const pulledByKey = new Map(
+    (Array.isArray(pulledSubtitles) ? pulledSubtitles : []).filter((sub) => typeof sub?.cacheKey === "string" && sub.cacheKey).map((sub) => [sub.cacheKey, sub])
+  );
+  const transcriptSyncOn = syncPrefs?.syncTranscripts !== false;
+  let subtitleHashes = {};
+  if (transcriptSyncOn) {
+    subtitleHashes = { ...base.subtitleHashes || {} };
+    const localByKey = new Map(
+      (Array.isArray(localSubtitles) ? localSubtitles : []).filter((sub) => sub?.cacheKey).map((sub) => [sub.cacheKey, sub])
+    );
+    for (const [key, pulled] of pulledByKey) {
+      const sub = localByKey.get(key);
+      if (!sub || !Array.isArray(sub.cues) || sub.cues.length === 0) continue;
+      if (!pulled || !Array.isArray(pulled.cues) || pulled.cues.length === 0) {
+        continue;
+      }
+      const localPayload = compactSubtitleForSync(sub);
+      const localHash = hashSyncPayload(localPayload);
+      if (localHash !== hashSyncPayload(compactSubtitleForSync(pulled))) {
+        continue;
+      }
+      subtitleHashes[localPayload.cacheKey] = localHash;
+    }
+  }
+  return {
+    initialized: true,
+    prefsHash: hashSyncPayload(syncPrefs || {}),
+    // A category disabled on the server clears its baseline so enabling it
+    // later uploads local data instead of assuming a rejected push landed.
+    settingsHash: syncPrefs?.syncSettings === false ? "" : hashSyncPayload(localSettings || {}),
+    apiKeysHash: syncPrefs?.syncApiKeys === false ? "" : hashSyncPayload(localKeys || {}),
+    subtitleHashes,
+    pendingDeletedProviders: base.pendingDeletedProviders || [],
+    pendingDeletedCacheKeys: base.pendingDeletedCacheKeys || []
+  };
+}
 function base64ToUint8(b64) {
   if (typeof Buffer !== "undefined") {
     return new Uint8Array(Buffer.from(b64, "base64"));
@@ -5048,7 +5338,13 @@ ${message}`.trim() : message
       return true;
     }
   }
-  async function callSyncApi(serverUrl, path, { method = "GET", token = "", body = null, timeoutMs = 1e4 } = {}) {
+  async function callSyncApi(serverUrl, path, {
+    method = "GET",
+    token = "",
+    body = null,
+    headers: extraHeaders = {},
+    timeoutMs = 1e4
+  } = {}) {
     const primaryBase = normalizeSyncServerUrl(serverUrl);
     const basesToTry = [primaryBase];
     if (primaryBase === "https://lm-subs.vercel.app") {
@@ -5056,18 +5352,29 @@ ${message}`.trim() : message
     }
     let lastErr = null;
     for (const base of basesToTry) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      const headers = {};
+      const headers = { ...extraHeaders || {} };
       if (body !== null) headers["Content-Type"] = "application/json";
       if (token) headers.Authorization = `Bearer ${token}`;
       try {
-        const res = await fetchImpl(`${base}${path}`, {
-          method,
-          headers,
-          body: body !== null ? JSON.stringify(body) : void 0,
-          signal: controller.signal
-        });
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          `${base}${path}`,
+          {
+            method,
+            headers,
+            body: body !== null ? JSON.stringify(body) : void 0
+          },
+          timeoutMs
+        );
+        const etag = res.headers?.get?.("etag") || "";
+        if (res.status === 304) {
+          return {
+            ok: true,
+            notModified: true,
+            _resolvedBase: base,
+            _etag: etag
+          };
+        }
         const json = await res.json().catch(() => null);
         if (!res.ok || !json?.ok) {
           const errMsg = json?.error || `Cloud service returned HTTP ${res.status}`;
@@ -5077,14 +5384,14 @@ ${message}`.trim() : message
           throw err;
         }
         json._resolvedBase = base;
+        if (etag) json._etag = etag;
         return json;
       } catch (err) {
         lastErr = err;
+        if (err?.code === "ETIMEDOUT") break;
         if (err?.status && err.status !== 404 && err.status < 500) {
           break;
         }
-      } finally {
-        clearTimeout(timer);
       }
     }
     throw lastErr || new Error("Could not reach LM Subs cloud service.");
@@ -5115,7 +5422,14 @@ ${message}`.trim() : message
       return null;
     }
   }
-  async function runBidirectionalCloudSync({
+  let cloudSyncTail = Promise.resolve();
+  function runBidirectionalCloudSync(options = {}) {
+    const run = cloudSyncTail.catch(() => {
+    }).then(() => runBidirectionalCloudSyncInternal(options));
+    cloudSyncTail = run;
+    return run;
+  }
+  async function runBidirectionalCloudSyncInternal({
     deletedProviders = [],
     deletedCacheKeys = [],
     pushOnly = false,
@@ -5138,33 +5452,81 @@ ${message}`.trim() : message
       getSecretApiKeysMap(storageArea),
       getSubtitleCacheList(storageArea)
     ]);
-    const pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
-      method: "POST",
-      token,
-      body: {
-        syncPreferences: syncPrefs,
-        ...syncPrefs.syncSettings ? { settings: localSettings } : {},
-        ...syncPrefs.syncApiKeys ? { apiKeys: localKeys } : {},
-        deletedProviders,
-        deletedCacheKeys,
-        ...syncPrefs.syncTranscripts ? { subtitles: localSubtitles.slice(0, 35) } : {}
-      },
-      timeoutMs: 12e3
+    const pushPlan = planCloudSyncPush({
+      profile,
+      syncPrefs,
+      localSettings,
+      localKeys,
+      localSubtitles,
+      deletedProviders,
+      deletedCacheKeys
     });
-    const activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+    let pushRes = null;
+    let activeServerUrl = profile.serverUrl;
+    if (pushPlan.shouldPush) {
+      try {
+        pushRes = await callSyncApi(profile.serverUrl, "/api/sync/push", {
+          method: "POST",
+          token,
+          body: pushPlan.body,
+          timeoutMs: 12e3
+        });
+      } catch (err) {
+        if (deletedProviders.length > 0 || deletedCacheKeys.length > 0) {
+          const prevState = profile.pushState || {
+            initialized: false,
+            prefsHash: "",
+            settingsHash: "",
+            apiKeysHash: "",
+            subtitleHashes: {}
+          };
+          await saveCloudSyncProfile(
+            {
+              pushState: {
+                ...prevState,
+                pendingDeletedProviders: [
+                  ...prevState.pendingDeletedProviders || [],
+                  ...deletedProviders
+                ],
+                pendingDeletedCacheKeys: [
+                  ...prevState.pendingDeletedCacheKeys || [],
+                  ...deletedCacheKeys
+                ]
+              }
+            },
+            storageArea
+          ).catch(() => {
+          });
+        }
+        throw err;
+      }
+      activeServerUrl = pushRes._resolvedBase || profile.serverUrl;
+      await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pushState: pushPlan.nextPushState
+        },
+        storageArea
+      );
+    }
     if (pushOnly) {
       const updated = await saveCloudSyncProfile(
         {
           serverUrl: activeServerUrl,
           connected: true,
-          syncPreferences: pushRes.summary?.syncPreferences || syncPrefs,
-          keyHints: pushRes.summary?.keyHints || profile.keyHints,
-          subtitleCount: pushRes.summary?.subtitleCount ?? profile.subtitleCount,
-          lastSyncedAt: pushRes.syncedAt || (/* @__PURE__ */ new Date()).toISOString()
+          syncPreferences: pushRes?.summary?.syncPreferences || syncPrefs,
+          keyHints: pushRes?.summary?.keyHints || profile.keyHints,
+          subtitleCount: pushRes?.summary?.subtitleCount ?? profile.subtitleCount,
+          lastSyncedAt: pushRes?.syncedAt || (/* @__PURE__ */ new Date()).toISOString()
         },
         storageArea
       );
       return { ok: true, profile: updated };
+    }
+    const pullHeaders = {};
+    if (profile.pullEtag && activeServerUrl === profile.serverUrl) {
+      pullHeaders["If-None-Match"] = profile.pullEtag;
     }
     const pullRes = await callSyncApi(
       activeServerUrl,
@@ -5172,9 +5534,32 @@ ${message}`.trim() : message
       {
         method: "GET",
         token,
+        headers: pullHeaders,
         timeoutMs: 12e3
       }
     );
+    if (pullRes.notModified) {
+      const updatedProfile2 = await saveCloudSyncProfile(
+        {
+          serverUrl: activeServerUrl,
+          connected: true,
+          pullEtag: pullRes._etag || profile.pullEtag,
+          lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          ...pushRes?.summary ? {
+            syncPreferences: pushRes.summary.syncPreferences || syncPrefs,
+            keyHints: pushRes.summary.keyHints || profile.keyHints,
+            subtitleCount: pushRes.summary.subtitleCount ?? profile.subtitleCount
+          } : {}
+        },
+        storageArea
+      );
+      return {
+        ok: true,
+        notModified: true,
+        profile: updatedProfile2,
+        mergeResult: { addedEntries: [], updatedEntries: [] }
+      };
+    }
     const mergedPrefs = pullRes.syncPreferences || syncPrefs;
     if (mergedPrefs.syncSettings && pullRes.settings && typeof pullRes.settings === "object") {
       await saveSettings(pullRes.settings, storageArea);
@@ -5196,6 +5581,25 @@ ${message}`.trim() : message
         await broadcastUpdatedSubtitlesToTabs(changedEntries);
       }
     }
+    const accountChanged = Boolean(
+      profile.user?.id && pullRes.user?.id && profile.user.id !== pullRes.user.id
+    );
+    let nextPushState = null;
+    if (!accountChanged) {
+      const [mergedSettings, mergedKeys, mergedSubtitles] = await Promise.all([
+        getSettings(storageArea),
+        getSecretApiKeysMap(storageArea),
+        getSubtitleCacheList(storageArea)
+      ]);
+      const previousPushState = pushRes ? pushPlan.nextPushState : profile.pushState;
+      nextPushState = refreshCloudSyncPushState(previousPushState, {
+        syncPrefs: mergedPrefs,
+        localSettings: mergedSettings,
+        localKeys: mergedKeys,
+        localSubtitles: mergedSubtitles,
+        pulledSubtitles: Array.isArray(pullRes.subtitles) ? pullRes.subtitles : []
+      });
+    }
     const updatedProfile = await saveCloudSyncProfile(
       {
         serverUrl: activeServerUrl,
@@ -5204,7 +5608,9 @@ ${message}`.trim() : message
         user: pullRes.user || profile.user,
         keyHints: pullRes.keyHints || {},
         subtitleCount: Array.isArray(pullRes.subtitles) ? pullRes.subtitles.length : 0,
-        lastSyncedAt: pullRes.syncedAt || (/* @__PURE__ */ new Date()).toISOString()
+        lastSyncedAt: pullRes.syncedAt || (/* @__PURE__ */ new Date()).toISOString(),
+        pullEtag: pullRes._etag || "",
+        pushState: nextPushState
       },
       storageArea
     );
@@ -5237,7 +5643,12 @@ ${message}`.trim() : message
       if (runtimeApi?.getURL) {
         const metaUrl = runtimeApi.getURL("build-meta.json");
         if (metaUrl && metaUrl.startsWith("chrome-extension://")) {
-          const res = await fetchImpl(metaUrl, { cache: "no-store" });
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            metaUrl,
+            { cache: "no-store" },
+            LOCAL_META_TIMEOUT_MS
+          );
           if (res?.ok) {
             const json = await res.json();
             if (typeof json?.buildId === "string") {
@@ -5250,22 +5661,100 @@ ${message}`.trim() : message
     }
     return { version: manifestVersion, buildId };
   }
+  function buildRemoteReleaseMeta(json, { serverBase, assetBase = "", source = "server" }) {
+    const version = String(json.version);
+    return {
+      version,
+      buildId: String(json.buildId || ""),
+      zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
+      zipSha256: String(json.zipSha256 || ""),
+      serverBase,
+      assetBase,
+      source,
+      notes: resolveReleaseNotes(version, json.notes || null)
+    };
+  }
+  async function fetchGitHubLatestReleaseMeta() {
+    try {
+      const apiRes = await fetchWithTimeout(
+        fetchImpl,
+        GITHUB_LATEST_RELEASE_API_URL,
+        {
+          cache: "no-store",
+          headers: { Accept: "application/vnd.github+json" }
+        },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!apiRes?.ok) return null;
+      const release = await apiRes.json().catch(() => null);
+      const tag = String(release?.tag_name || "").trim();
+      if (!tag) return null;
+      const encodedTag = encodeURIComponent(tag);
+      const tagDocsBase = `https://raw.githubusercontent.com/${GITHUB_REPO_SLUG}/${encodedTag}/docs`;
+      const metaRes = await fetchWithTimeout(
+        fetchImpl,
+        `${tagDocsBase}/releases/latest.json`,
+        { cache: "no-store" },
+        RELEASE_META_TIMEOUT_MS
+      );
+      if (!metaRes?.ok) return null;
+      const meta = await metaRes.json().catch(() => null);
+      if (!meta?.version) return null;
+      return { meta, assetBase: tagDocsBase };
+    } catch {
+      return null;
+    }
+  }
   async function fetchRemoteReleaseMeta(serverBase) {
     const base = normalizeSyncServerUrl(serverBase || HOSTED_CLOUD_URL);
-    for (const candidate of [`${base}/releases/latest.json`, `${base}/api/version`]) {
+    const attempts = [
+      {
+        kind: "json",
+        url: GITHUB_RAW_RELEASE_META_URL,
+        assetBase: GITHUB_RAW_DOCS_BASE,
+        source: "github-raw"
+      },
+      { kind: "github-release", source: "github-release" },
+      {
+        kind: "json",
+        url: `${base}/releases/latest.json`,
+        assetBase: "",
+        source: "vercel-release"
+      },
+      {
+        kind: "json",
+        url: `${base}/api/version`,
+        assetBase: "",
+        source: "vercel-version"
+      }
+    ];
+    for (const attempt of attempts) {
       try {
-        const res = await fetchImpl(candidate, { cache: "no-store" });
+        if (attempt.kind === "github-release") {
+          const githubMeta = await fetchGitHubLatestReleaseMeta();
+          if (githubMeta) {
+            return buildRemoteReleaseMeta(githubMeta.meta, {
+              serverBase: base,
+              assetBase: githubMeta.assetBase,
+              source: attempt.source
+            });
+          }
+          continue;
+        }
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          attempt.url,
+          { cache: "no-store" },
+          RELEASE_META_TIMEOUT_MS
+        );
         if (!res?.ok) continue;
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
         if (json?.version) {
-          return {
-            version: String(json.version),
-            buildId: String(json.buildId || ""),
-            zipUrl: String(json.zipUrl || "/releases/lm-subs-latest.zip"),
-            zipSha256: String(json.zipSha256 || ""),
+          return buildRemoteReleaseMeta(json, {
             serverBase: base,
-            notes: resolveReleaseNotes(String(json.version), json.notes || null)
-          };
+            assetBase: attempt.assetBase,
+            source: attempt.source
+          });
         }
       } catch {
       }
@@ -5292,9 +5781,32 @@ ${message}`.trim() : message
     const rawZipUrl = zipUrl || prevStatus.zipUrl || "/releases/lm-subs-latest.zip";
     const resolvedZipUrl = /^https?:\/\//i.test(rawZipUrl) ? rawZipUrl : `${base}${rawZipUrl.startsWith("/") ? "" : "/"}${rawZipUrl}`;
     const expectedSha = zipSha256 || prevStatus.zipSha256 || "";
-    const res = await fetchImpl(resolvedZipUrl, { cache: "no-store" });
-    if (!res?.ok) {
-      throw new Error(`Failed to download update package (HTTP ${res?.status || 0}).`);
+    let res = null;
+    let lastZipError = null;
+    for (const candidateUrl of buildReleaseZipCandidates(
+      resolvedZipUrl,
+      base
+    )) {
+      try {
+        const attempt = await fetchWithTimeout(
+          fetchImpl,
+          candidateUrl,
+          { cache: "no-store" },
+          RELEASE_ZIP_TIMEOUT_MS
+        );
+        if (attempt?.ok) {
+          res = attempt;
+          break;
+        }
+        lastZipError = new Error(
+          `Failed to download update package (HTTP ${attempt?.status || 0}).`
+        );
+      } catch (err) {
+        lastZipError = err;
+      }
+    }
+    if (!res) {
+      throw lastZipError || new Error("Failed to download update package (HTTP 0).");
     }
     const zipBytes = new Uint8Array(await res.arrayBuffer());
     const applied = await applyUpdateToDirectoryHandle(dirHandle, zipBytes, {
@@ -5357,7 +5869,11 @@ ${message}`.trim() : message
       remoteVersion: remote.version,
       remoteBuildId: remote.buildId
     });
-    const resolvedZipUrl = /^https?:\/\//i.test(remote.zipUrl) ? remote.zipUrl : `${remote.serverBase}${remote.zipUrl.startsWith("/") ? "" : "/"}${remote.zipUrl}`;
+    const resolvedZipUrl = resolveReleaseZipUrl(
+      remote,
+      remote.serverBase,
+      remote.assetBase
+    );
     if (!newer) {
       const upToDate = await saveUpdateStatus(
         {
@@ -5458,31 +5974,54 @@ ${howToApply}` : howToApply,
       silentNotification: true
     });
     try {
-      const notifRes = await callSyncApi(profile.serverUrl, "/api/notifications", {
-        method: "GET",
-        token,
-        timeoutMs: 8e3
-      });
-      if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
-        const existingLocal = await getNotifications(storageArea);
-        const existingIds = new Set(existingLocal.map((n) => n.id));
-        for (const item of [...notifRes.notifications].reverse()) {
-          const cloudKey = `cloud_${item.id}`;
-          if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
-          await appendNotification(
-            {
-              id: cloudKey,
-              kind: item.kind || "info",
-              title: item.title || "LM Subs",
-              body: item.body || "",
-              cacheKey: item.cacheKey || null,
-              read: true,
-              createdAt: item.createdAt
-            },
+      const activeProfile = syncRes?.profile || profile;
+      const notifHeaders = {};
+      if (activeProfile.notificationsEtag) {
+        notifHeaders["If-None-Match"] = activeProfile.notificationsEtag;
+      }
+      const notifRes = await callSyncApi(
+        activeProfile.serverUrl,
+        "/api/notifications",
+        {
+          method: "GET",
+          token,
+          headers: notifHeaders,
+          timeoutMs: 8e3
+        }
+      );
+      if (notifRes.notModified) {
+        if (notifRes._etag && notifRes._etag !== activeProfile.notificationsEtag) {
+          await saveCloudSyncProfile(
+            { notificationsEtag: notifRes._etag },
             storageArea
           );
         }
-        await syncToolbarBadge();
+      } else {
+        if (Array.isArray(notifRes?.notifications) && notifRes.notifications.length > 0) {
+          const existingLocal = await getNotifications(storageArea);
+          const existingIds = new Set(existingLocal.map((n) => n.id));
+          for (const item of [...notifRes.notifications].reverse()) {
+            const cloudKey = `cloud_${item.id}`;
+            if (existingIds.has(cloudKey) || existingIds.has(item.id)) continue;
+            await appendNotification(
+              {
+                id: cloudKey,
+                kind: item.kind || "info",
+                title: item.title || "LM Subs",
+                body: item.body || "",
+                cacheKey: item.cacheKey || null,
+                read: true,
+                createdAt: item.createdAt
+              },
+              storageArea
+            );
+          }
+          await syncToolbarBadge();
+        }
+        await saveCloudSyncProfile(
+          { notificationsEtag: notifRes._etag || "" },
+          storageArea
+        );
       }
     } catch {
     }
@@ -5510,7 +6049,10 @@ ${howToApply}` : howToApply,
         user: res.user,
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
-        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString()
+        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null
       },
       storageArea
     );
@@ -5532,7 +6074,10 @@ ${howToApply}` : howToApply,
           user: meRes.user,
           keyHints: meRes.summary?.keyHints || {},
           subtitleCount: meRes.summary?.subtitleCount || 0,
-          lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString()
+          lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          pullEtag: "",
+          notificationsEtag: "",
+          pushState: null
         },
         storageArea
       );
@@ -5556,7 +6101,10 @@ ${howToApply}` : howToApply,
         user: res.user,
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
-        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString()
+        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null
       },
       storageArea
     );
@@ -5574,6 +6122,10 @@ ${howToApply}` : howToApply,
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
     return runBidirectionalCloudSync();
   }
   async function handleSyncEmailSendCode(msg) {
@@ -5617,7 +6169,10 @@ ${howToApply}` : howToApply,
         user: res.user,
         keyHints: res.summary?.keyHints || {},
         subtitleCount: res.summary?.subtitleCount || 0,
-        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString()
+        lastSyncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null
       },
       storageArea
     );
@@ -5635,6 +6190,10 @@ ${howToApply}` : howToApply,
     if (Array.isArray(pullRes.subtitles) && pullRes.subtitles.length > 0) {
       await mergeCloudSubtitlesIntoCache(pullRes.subtitles, storageArea);
     }
+    await saveCloudSyncProfile(
+      { pullEtag: pullRes._etag || "" },
+      storageArea
+    );
     return runBidirectionalCloudSync();
   }
   async function handleSyncSavePreferences(msg) {
@@ -5655,11 +6214,23 @@ ${howToApply}` : howToApply,
           purgeDisabled: Boolean(msg?.purgeDisabled)
         }
       });
+      const updatedPrefs = res.syncPreferences || profile.syncPreferences;
+      const prevPushState = normalizeCloudSyncPushState(profile.pushState);
+      const purgedPushState = prevPushState ? {
+        ...prevPushState,
+        subtitleHashes: updatedPrefs?.syncTranscripts === false ? {} : prevPushState.subtitleHashes || {},
+        settingsHash: updatedPrefs?.syncSettings === false ? "" : prevPushState.settingsHash || "",
+        apiKeysHash: updatedPrefs?.syncApiKeys === false ? "" : prevPushState.apiKeysHash || ""
+      } : null;
       const updated = await saveCloudSyncProfile(
         {
-          syncPreferences: res.syncPreferences || profile.syncPreferences,
+          syncPreferences: updatedPrefs,
           keyHints: res.summary?.keyHints || {},
-          subtitleCount: res.summary?.subtitleCount ?? profile.subtitleCount
+          subtitleCount: res.summary?.subtitleCount ?? profile.subtitleCount,
+          ...msg?.purgeDisabled ? {
+            pullEtag: "",
+            ...purgedPushState ? { pushState: purgedPushState } : {}
+          } : {}
         },
         storageArea
       );
@@ -5703,7 +6274,11 @@ ${howToApply}` : howToApply,
         connected: false,
         user: null,
         keyHints: {},
-        subtitleCount: 0
+        subtitleCount: 0,
+        lastSyncedAt: null,
+        pullEtag: "",
+        notificationsEtag: "",
+        pushState: null
       },
       storageArea
     );
@@ -7018,17 +7593,35 @@ function installBackgroundAutomation(dispatcher, {
   const invoke = (msg) => new Promise((resolve) => {
     dispatcher(msg, {}, (res) => resolve(res));
   });
-  const scheduleAlarms = () => {
-    try {
-      alarmsApi?.create?.(ALARM_NAMES.UPDATE_CHECK, {
+  const alarmSpecs = [
+    [
+      ALARM_NAMES.UPDATE_CHECK,
+      {
+        delayInMinutes: UPDATE_CHECK_PERIOD_MINUTES,
+        periodInMinutes: UPDATE_CHECK_PERIOD_MINUTES
+      }
+    ],
+    [
+      ALARM_NAMES.CLOUD_SYNC,
+      {
         delayInMinutes: 1,
-        periodInMinutes: 15
-      });
-      alarmsApi?.create?.(ALARM_NAMES.CLOUD_SYNC, {
-        delayInMinutes: 1,
-        periodInMinutes: 5
-      });
-    } catch {
+        periodInMinutes: CLOUD_SYNC_PERIOD_MINUTES
+      }
+    ]
+  ];
+  const scheduleAlarms = async ({ force = false } = {}) => {
+    if (!alarmsApi?.create) return;
+    for (const [name, spec] of alarmSpecs) {
+      try {
+        if (!force && typeof alarmsApi.get === "function") {
+          const existing = await alarmsApi.get(name);
+          if (existing && existing.periodInMinutes === spec.periodInMinutes) {
+            continue;
+          }
+        }
+        alarmsApi.create(name, spec);
+      } catch {
+      }
     }
   };
   scheduleAlarms();
@@ -7043,7 +7636,7 @@ function installBackgroundAutomation(dispatcher, {
     }
   });
   runtimeApi?.onStartup?.addListener?.(() => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     invoke({
       type: RUNTIME_MESSAGE.BACKGROUND_SYNC_TICK,
       includeUpdateCheck: true
@@ -7051,7 +7644,7 @@ function installBackgroundAutomation(dispatcher, {
     });
   });
   runtimeApi?.onInstalled?.addListener?.((details) => {
-    scheduleAlarms();
+    scheduleAlarms({ force: true });
     if (details?.reason === "install") {
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const extId = runtimeApi?.id || "";
@@ -7106,8 +7699,16 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   });
 }
 export {
+  CLOUD_SYNC_PERIOD_MINUTES,
+  UPDATE_CHECK_PERIOD_MINUTES,
+  buildReleaseZipCandidates,
+  compactSubtitleForSync,
   createExternalMessageDispatcher,
   createRuntimeDispatcher,
+  hashSyncPayload,
   installBackgroundAutomation,
-  isAllowedExternalWebSender
+  isAllowedExternalWebSender,
+  planCloudSyncPush,
+  refreshCloudSyncPushState,
+  resolveReleaseZipUrl
 };

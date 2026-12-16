@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Switch, Tooltip } from "radix-ui";
 import { maskEmail } from "../lib/avatars.js";
+import { fetchWithTimeout } from "../lib/fetch-timeout.js";
 import { buildSampleStatsDataset } from "./demo-data.jsx";
 import {
   buildUnifiedStatsReport,
@@ -29,9 +30,12 @@ export function StatsView({ token, user, onOpenSignIn }) {
     setLoading(true);
     setError("");
     try {
-      const res = await fetch("/api/stats", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithTimeout(
+        fetch,
+        "/api/stats",
+        { headers: { Authorization: `Bearer ${token}` } },
+        12000
+      );
       const data = await res.json();
       if (!res.ok || !data?.ok) {
         setError(data?.error || "Could not load account statistics.");
@@ -58,9 +62,12 @@ export function StatsView({ token, user, onOpenSignIn }) {
       setNotebookLmStats(null);
       return;
     }
-    fetch("/api/notebooklm/stats", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    fetchWithTimeout(
+      fetch,
+      "/api/notebooklm/stats",
+      { headers: { Authorization: `Bearer ${token}` } },
+      12000
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setNotebookLmStats(d?.ok ? d.stats : null))
       .catch(() => setNotebookLmStats(null));

@@ -4,11 +4,11 @@
  */
 export const PROJECT_STATS = Object.freeze({
   "version": "0.2.9",
-  "totalLoc": 55594,
-  "nonBlankLoc": 50919,
-  "sourceFiles": 137,
-  "automatedTests": 149,
-  "testSuites": 22,
+  "totalLoc": 58521,
+  "nonBlankLoc": 53697,
+  "sourceFiles": 140,
+  "automatedTests": 165,
+  "testSuites": 23,
   "sttProviders": 12,
   "exportFormats": 6,
   "captionThemes": 6,
@@ -20,9 +20,9 @@ export const PROJECT_STATS = Object.freeze({
   "keyboardShortcuts": 12,
   "apiEndpoints": 30,
   "postgresTables": 10,
-  "releaseZipKb": 235.8,
+  "releaseZipKb": 240.9,
   "mv3RuntimeDependencies": 0,
-  "commitsShipped": 42,
+  "commitsShipped": 133,
   "mergedPullRequests": 17,
   "releasesPublished": 5,
   "firstCommitDate": "Oct 24, 2026",
@@ -35,8 +35,8 @@ export const PROJECT_STATS = Object.freeze({
       "label": "Chrome MV3 Extension & Player Overlay",
       "detail": "Service worker, closed-ShadowRoot player bar, styler, transcript drawer, popup, and settings",
       "files": 9,
-      "loc": 14641,
-      "sharePct": 26.3
+      "loc": 15294,
+      "sharePct": 26.1
     },
     {
       "id": "ui_markup_styles",
@@ -44,78 +44,78 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "Shared alabaster/graphite/cobalt token system, responsive split layouts, and brand SVG assets",
       "files": 36,
       "loc": 9509,
-      "sharePct": 17.1
+      "sharePct": 16.2
+    },
+    {
+      "id": "test_suite",
+      "label": "Automated E2E, Crypto & Guardrail Tests",
+      "detail": "End-to-end MV3 pipeline, PGlite SQL sync, AES-256-GCM isolation, SHA-256 zip, and UI guardrails",
+      "files": 23,
+      "loc": 9057,
+      "sharePct": 15.5
     },
     {
       "id": "core_engine",
       "label": "Subtitle, Audio & 12-Provider STT Engine",
       "detail": "MP4 audio demuxer, cue reflow, smart chapters, 12 BYOK speech adapters, and SHA-256 updater",
-      "files": 19,
-      "loc": 7932,
-      "sharePct": 14.3
+      "files": 21,
+      "loc": 8201,
+      "sharePct": 14
     },
     {
       "id": "web_app",
       "label": "React Web App & Cloud Library",
       "detail": "Interactive screening stage, cloud vault, inline cue editor, notifications, guide, and stats views",
       "files": 19,
-      "loc": 7887,
-      "sharePct": 14.2
-    },
-    {
-      "id": "test_suite",
-      "label": "Automated E2E, Crypto & Guardrail Tests",
-      "detail": "End-to-end MV3 pipeline, PGlite SQL sync, AES-256-GCM isolation, SHA-256 zip, and UI guardrails",
-      "files": 22,
-      "loc": 7558,
-      "sharePct": 13.6
+      "loc": 8125,
+      "sharePct": 13.9
     },
     {
       "id": "docs_schema_tooling",
       "label": "SQL Schema, Build Pipeline & Documentation",
       "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
       "files": 26,
-      "loc": 5282,
-      "sharePct": 9.5
+      "loc": 5309,
+      "sharePct": 9.1
     },
     {
       "id": "cloud_api",
       "label": "Hono + Neon Postgres Cloud API",
       "detail": "OAuth 2.0, passwordless 6-digit email auth, HKDF + AES-256-GCM key vault, sync, and telemetry",
       "files": 6,
-      "loc": 2785,
-      "sharePct": 5
+      "loc": 3026,
+      "sharePct": 5.2
     }
   ],
   "languages": [
     {
       "label": "JavaScript / ESM (.js, .mjs)",
-      "files": 66,
-      "loc": 36457,
-      "sharePct": 65.6
+      "files": 69,
+      "loc": 39126,
+      "sharePct": 66.9
     },
     {
       "label": "React JSX (.jsx)",
       "files": 19,
-      "loc": 7887,
-      "sharePct": 14.2
+      "loc": 8125,
+      "sharePct": 13.9
     },
     {
       "label": "HTML & Vector SVG (.html, .svg)",
       "files": 33,
       "loc": 5108,
-      "sharePct": 9.2
+      "sharePct": 8.7
     },
     {
       "label": "CSS Design System (.css)",
       "files": 2,
       "loc": 4293,
-      "sharePct": 7.7
+      "sharePct": 7.3
     },
     {
       "label": "Documentation (.md)",
       "files": 6,
-      "loc": 1135,
+      "loc": 1155,
       "sharePct": 2
     },
     {
