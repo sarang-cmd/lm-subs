@@ -1164,33 +1164,75 @@ export function createSyncApp({
 
     const includeSecrets = c.req.query("includeSecrets") === "1";
 
-    // Read the fingerprint in one statement so the counts and latest updated_at
-    // values come from the same snapshot. includeSecrets is part of the tag
-    // because the payload differs when decrypted keys are requested.
-    const fingerprintRes = await db.query(
-      `SELECT
-         (SELECT COUNT(*)::int FROM lmsubs_subtitles WHERE user_id = $1) AS subtitle_count,
-         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
-            FROM lmsubs_subtitles WHERE user_id = $1) AS subtitles_latest,
-         (SELECT COUNT(*)::int FROM lmsubs_user_api_keys WHERE user_id = $1) AS key_count,
-         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
-            FROM lmsubs_user_api_keys WHERE user_id = $1) AS keys_latest,
-         (SELECT COUNT(*)::int FROM lmsubs_user_settings WHERE user_id = $1) AS settings_count,
-         (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
-            FROM lmsubs_user_settings WHERE user_id = $1) AS settings_latest`,
-      [user.id]
-    );
-    const fingerprint = fingerprintRes.rows[0] || {};
-    const etag = buildWeakEtag("sync-pull", {
-      userId: user.id,
-      includeSecrets: includeSecrets ? "1" : "0",
-      subtitleCount: Number(fingerprint.subtitle_count) || 0,
-      subtitlesLatest: fingerprintText(fingerprint.subtitles_latest),
-      keyCount: Number(fingerprint.key_count) || 0,
-      keysLatest: fingerprintText(fingerprint.keys_latest),
-      settingsCount: Number(fingerprint.settings_count) || 0,
-      settingsLatest: fingerprintText(fingerprint.settings_latest),
-    });
+    // The fingerprint uses row counts and latest updated_at values. Account
+    // fields returned in the response are also part of the tag, because a name
+    // or avatar change must invalidate the cached payload.
+    const readFingerprint = async () => {
+      const fingerprintRes = await db.query(
+        `SELECT
+           (SELECT COUNT(*)::int FROM lmsubs_subtitles WHERE user_id = $1) AS subtitle_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_subtitles WHERE user_id = $1) AS subtitles_latest,
+           (SELECT COUNT(*)::int FROM lmsubs_user_api_keys WHERE user_id = $1) AS key_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_user_api_keys WHERE user_id = $1) AS keys_latest,
+           (SELECT COUNT(*)::int FROM lmsubs_user_settings WHERE user_id = $1) AS settings_count,
+           (SELECT COALESCE(EXTRACT(EPOCH FROM MAX(updated_at)), 0)::text
+              FROM lmsubs_user_settings WHERE user_id = $1) AS settings_latest`,
+        [user.id]
+      );
+      const row = fingerprintRes.rows[0] || {};
+      return {
+        subtitleCount: Number(row.subtitle_count) || 0,
+        subtitlesLatest: fingerprintText(row.subtitles_latest),
+        keyCount: Number(row.key_count) || 0,
+        keysLatest: fingerprintText(row.keys_latest),
+        settingsCount: Number(row.settings_count) || 0,
+        settingsLatest: fingerprintText(row.settings_latest),
+      };
+    };
+    const accountFields = {
+      accountEmail: user.email || "",
+      accountName: user.name || "",
+      accountAvatarUrl: user.avatarUrl || "",
+      accountAuthProvider: user.authProvider || "email",
+      accountIsAdmin: isAdminUser(user) ? "1" : "0",
+    };
+    const makeSyncPullEtag = (fingerprint) =>
+      buildWeakEtag("sync-pull", {
+        userId: user.id,
+        ...accountFields,
+        includeSecrets: includeSecrets ? "1" : "0",
+        ...fingerprint,
+      });
+    const readPullPayload = () =>
+      Promise.all([
+        db.query(
+          `SELECT settings_json, sync_prefs_json, updated_at
+           FROM lmsubs_user_settings
+           WHERE user_id = $1`,
+          [user.id]
+        ),
+        db.query(
+          `SELECT provider_id, ciphertext_b64, iv_b64, tag_b64, key_hint, updated_at
+           FROM lmsubs_user_api_keys
+           WHERE user_id = $1
+           ORDER BY provider_id ASC`,
+          [user.id]
+        ),
+        db.query(
+          `SELECT cache_key, artifact_id, notebook_id, media_token, title, language,
+                  provider, model, cue_count, spoken_seconds, original_bytes, extracted_bytes,
+                  latency_ms, failover_used, cues_json, updated_at
+           FROM lmsubs_subtitles
+           WHERE user_id = $1
+           ORDER BY updated_at DESC
+           LIMIT 60`,
+          [user.id]
+        ),
+      ]);
+    let fingerprint = await readFingerprint();
+    let etag = makeSyncPullEtag(fingerprint);
     if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
       return new Response(null, {
         status: 304,
@@ -1198,31 +1240,32 @@ export function createSyncApp({
       });
     }
 
-    const [settingsRes, keysRes, subsRes] = await Promise.all([
-      db.query(
-        `SELECT settings_json, sync_prefs_json, updated_at
-         FROM lmsubs_user_settings
-         WHERE user_id = $1`,
-        [user.id]
-      ),
-      db.query(
-        `SELECT provider_id, ciphertext_b64, iv_b64, tag_b64, key_hint, updated_at
-         FROM lmsubs_user_api_keys
-         WHERE user_id = $1
-         ORDER BY provider_id ASC`,
-        [user.id]
-      ),
-      db.query(
-        `SELECT cache_key, artifact_id, notebook_id, media_token, title, language,
-                provider, model, cue_count, spoken_seconds, original_bytes, extracted_bytes,
-                latency_ms, failover_used, cues_json, updated_at
-         FROM lmsubs_subtitles
-         WHERE user_id = $1
-         ORDER BY updated_at DESC
-         LIMIT 60`,
-        [user.id]
-      ),
-    ]);
+    // Re-read the fingerprint after the payload. When a write lands between
+    // the two reads, retry so the returned body and its ETag match one state.
+    let settingsRes;
+    let keysRes;
+    let subsRes;
+    let stableSnapshot = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      [settingsRes, keysRes, subsRes] = await readPullPayload();
+      const afterFingerprint = await readFingerprint();
+      if (
+        stableEtagValue(afterFingerprint) === stableEtagValue(fingerprint)
+      ) {
+        stableSnapshot = true;
+        break;
+      }
+      fingerprint = afterFingerprint;
+      etag = makeSyncPullEtag(fingerprint);
+    }
+    if (!stableSnapshot) {
+      // Under continuous writes, force the next request to fetch a fresh body.
+      etag = buildWeakEtag("sync-pull-shifting", {
+        userId: user.id,
+        includeSecrets: includeSecrets ? "1" : "0",
+        nonce: crypto.randomUUID(),
+      });
+    }
 
     const syncPreferences = normalizeSyncPreferences(
       settingsRes.rows[0]?.sync_prefs_json
@@ -1764,33 +1807,13 @@ export function createSyncApp({
       return c.json({ ok: false, error: "Unauthorized" }, 401);
     }
 
-    const fingerprintRes = await db.query(
-      `SELECT COUNT(*)::int AS total_count,
-              COUNT(*) FILTER (WHERE is_read = FALSE)::int AS unread_count,
-              COALESCE(EXTRACT(EPOCH FROM MAX(created_at)), 0)::text AS latest_created
-       FROM lmsubs_notifications
-       WHERE user_id = $1`,
-      [user.id]
-    );
-    const fingerprint = fingerprintRes.rows[0] || {};
-    const etag = buildWeakEtag("notifications", {
-      userId: user.id,
-      totalCount: Number(fingerprint.total_count) || 0,
-      unreadCount: Number(fingerprint.unread_count) || 0,
-      latestCreated: fingerprintText(fingerprint.latest_created),
-    });
-    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
-      });
-    }
-
+    // Read the rows once and derive the ETag from the exact response payload,
+    // so a concurrent write cannot pair a body with the wrong validator.
     const res = await db.query(
       `SELECT id, kind, title, body, cache_key, is_read, created_at
        FROM lmsubs_notifications
        WHERE user_id = $1
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT 50`,
       [user.id]
     );
@@ -1802,9 +1825,23 @@ export function createSyncApp({
       body: r.body,
       cacheKey: r.cache_key,
       read: Boolean(r.is_read),
-      createdAt: r.created_at,
+      createdAt:
+        r.created_at instanceof Date
+          ? r.created_at.toISOString()
+          : String(r.created_at || ""),
     }));
     const unreadCount = notifications.filter((n) => !n.read).length;
+    const etag = buildWeakEtag("notifications", {
+      userId: user.id,
+      unreadCount,
+      notifications,
+    });
+    if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, ...PRIVATE_REVALIDATE_HEADERS },
+      });
+    }
 
     c.header("ETag", etag);
     c.header("Cache-Control", PRIVATE_REVALIDATE_HEADERS["Cache-Control"]);
