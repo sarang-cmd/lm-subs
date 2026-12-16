@@ -433,10 +433,12 @@ them means:
 Update checks run on browser start (`runtime.onStartup`), on install or update
 (`runtime.onInstalled`), and then every 5 days through the update-check alarm.
 Chrome auto-updates installs that came from the Chrome Web Store, so those
-users do not depend on this check. The extension only fetches release version
-metadata (and, for manually loaded unpacked copies that linked a folder, the
-release ZIP); it never downloads or executes remote code. An offline check
-fails quietly and retries on the next start or alarm.
+users do not depend on this check. Version checks read only release metadata.
+For manually loaded unpacked copies that linked a folder, the updater can
+download the release ZIP, verify its SHA-256 checksum, and write its bundled
+files into that linked folder. Web Store installs update through Chrome and do
+not use that linked-folder path. An offline check fails quietly and retries on
+the next start or alarm.
 
 ### 8. Optional, when you have time
 
