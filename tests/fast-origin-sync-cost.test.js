@@ -28,6 +28,7 @@ import {
   saveCloudSyncProfile,
   saveSettings,
   setApiKey,
+  setSecretCloudSyncToken,
 } from "../src/lib/storage.js";
 import { buildUnifiedStatsReport } from "../src/lib/stats-model.js";
 import {
@@ -99,7 +100,7 @@ async function signup(app, email, password = "correct-horse-battery") {
 }
 
 async function createTestApp() {
-  const db = await createDatabaseClient({ pgliteDataDir: "memory://" });
+  const db = await createDatabaseClient({ inMemory: true });
   const app = createSyncApp({
     dbPromise: Promise.resolve(db),
     encryptionSecret: "e2e-test-secret-material-for-lm-subs-fast-origin",
@@ -353,6 +354,23 @@ test("Sync pull ETag is per-user, changes with data, includeSecrets and preserve
     assert.notEqual(afterDelete.headers.get("etag"), afterEditEtag);
     const afterDeleteJson = await afterDelete.json();
     assert.equal(afterDeleteJson.subtitles.length, 0);
+    const afterDeleteEtag = afterDelete.headers.get("etag");
+
+    // Account fields returned by the pull are part of the ETag
+    await db.query("UPDATE lmsubs_users SET name = $1 WHERE email = $2", [
+      "Alice Renamed",
+      "etag-alice@lmsubs.dev",
+    ]);
+    const afterRename = await app.request("http://localhost/api/sync/pull?includeSecrets=0", {
+      headers: authHeaders(alice, { "If-None-Match": afterDeleteEtag }),
+    });
+    assert.equal(afterRename.status, 200, "an account name change invalidates the pull tag");
+    assert.equal((await afterRename.json()).user.name, "Alice Renamed");
+    const renamedEtag = afterRename.headers.get("etag");
+    const renamedCached = await app.request("http://localhost/api/sync/pull?includeSecrets=0", {
+      headers: authHeaders(alice, { "If-None-Match": renamedEtag }),
+    });
+    assert.equal(renamedCached.status, 304);
 
     // Version fallback is publicly cacheable
     const versionRes = await app.request("http://localhost/api/version");
@@ -819,12 +837,19 @@ test("Refresh baseline only marks pulled rows synced and re-uploads after disabl
     pendingDeletedCacheKeys: [],
   };
   const allOn = { syncApiKeys: true, syncTranscripts: true, syncSettings: true };
+  const pulledRemote = {
+    cacheKey: "artifact:remote",
+    title: "Remote",
+    language: "en",
+    provider: "groq",
+    cues: [{ startSec: 0, endSec: 1, text: "Remote cue." }],
+  };
   const refreshed = refreshCloudSyncPushState(base, {
     syncPrefs: allOn,
     localSettings: { fontSize: "large" },
     localKeys: { groq: "gsk_x" },
     localSubtitles,
-    pulledSubtitles: [{ cacheKey: "artifact:remote" }],
+    pulledSubtitles: [pulledRemote],
   });
   assert.ok(refreshed.subtitleHashes["artifact:remote"]);
   assert.notEqual(refreshed.subtitleHashes["artifact:remote"], "old-hash");
@@ -839,12 +864,54 @@ test("Refresh baseline only marks pulled rows synced and re-uploads after disabl
     "a new local row gets no baseline until pushed"
   );
 
+  // A local edit made while the pull ran is not marked synced by the old row
+  const editedLocal = [
+    {
+      cacheKey: "artifact:edited",
+      title: "Edited locally",
+      language: "en",
+      provider: "groq",
+      cues: [{ startSec: 0, endSec: 1, text: "New local edit." }],
+    },
+  ];
+  const editedRefreshed = refreshCloudSyncPushState(
+    {
+      ...base,
+      subtitleHashes: { "artifact:edited": "ack-old-hash" },
+    },
+    {
+      syncPrefs: allOn,
+      localSubtitles: editedLocal,
+      pulledSubtitles: [
+        {
+          cacheKey: "artifact:edited",
+          title: "Edited locally",
+          language: "en",
+          provider: "groq",
+          cues: [{ startSec: 0, endSec: 1, text: "Old server cue." }],
+        },
+      ],
+    }
+  );
+  assert.equal(
+    editedRefreshed.subtitleHashes["artifact:edited"],
+    "ack-old-hash",
+    "a concurrent local edit keeps its old baseline so the next push uploads it"
+  );
+  const editedPush = planCloudSyncPush({
+    profile: { pushState: editedRefreshed },
+    syncPrefs: allOn,
+    localSubtitles: editedLocal,
+  });
+  assert.equal(editedPush.shouldPush, true);
+  assert.equal(editedPush.body.subtitles[0].cues[0].text, "New local edit.");
+
   const disabled = refreshCloudSyncPushState(base, {
     syncPrefs: { syncApiKeys: false, syncTranscripts: false, syncSettings: false },
     localSettings: { fontSize: "large" },
     localKeys: { groq: "gsk_x" },
     localSubtitles,
-    pulledSubtitles: [{ cacheKey: "artifact:remote" }],
+    pulledSubtitles: [pulledRemote],
   });
   assert.deepEqual(disabled.subtitleHashes, {});
   assert.equal(disabled.settingsHash, "");
@@ -901,6 +968,71 @@ test("Cloud sync profile adds ETag and push-state defaults for existing users", 
   );
   assert.equal(cleared.pullEtag, "");
   assert.equal(cleared.pushState, null);
+});
+
+test("Purge keeps pending deletions and clears only purged category fingerprints", async () => {
+  const store = createMemoryStorage();
+  await setSecretCloudSyncToken("lms_purge_test_token", store);
+  await saveCloudSyncProfile(
+    {
+      serverUrl: "https://sync.test",
+      connected: true,
+      autoSync: false,
+      syncPreferences: {
+        syncApiKeys: true,
+        syncTranscripts: true,
+        syncSettings: true,
+      },
+      user: { id: "usr_purge", email: "purge@lmsubs.dev" },
+      pullEtag: 'W/"old-tag"',
+      pushState: {
+        initialized: true,
+        prefsHash: "p",
+        settingsHash: "s",
+        apiKeysHash: "k",
+        subtitleHashes: { "artifact:a": "h1" },
+        pendingDeletedProviders: ["groq"],
+        pendingDeletedCacheKeys: ["artifact:deleted"],
+      },
+    },
+    store
+  );
+  const dispatcher = createRuntimeDispatcher({
+    storageArea: store,
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).includes("/api/sync/preferences")) {
+        const body = init.body ? JSON.parse(init.body) : {};
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            syncPreferences: body.syncPreferences,
+            summary: { keyHints: {}, subtitleCount: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    },
+  });
+  const res = await invokeDispatcher(dispatcher, {
+    type: RUNTIME_MESSAGE.SYNC_SAVE_PREFERENCES,
+    syncPreferences: {
+      syncApiKeys: true,
+      syncTranscripts: false,
+      syncSettings: true,
+    },
+    purgeDisabled: true,
+  });
+  assert.equal(res.ok, true);
+  const profile = await getCloudSyncProfile(store);
+  assert.equal(profile.pullEtag, "");
+  assert.deepEqual(profile.pushState.subtitleHashes, {});
+  assert.equal(profile.pushState.settingsHash, "s");
+  assert.equal(profile.pushState.apiKeysHash, "k");
+  assert.deepEqual(profile.pushState.pendingDeletedProviders, ["groq"]);
+  assert.deepEqual(profile.pushState.pendingDeletedCacheKeys, [
+    "artifact:deleted",
+  ]);
 });
 
 test("Alarm intervals and startup or install re-create alarms and run checks", async () => {
@@ -1304,7 +1436,7 @@ test("Zero-valued stats rows stay numeric in the unified stats model", () => {
 test("Web app sends stored ETags, handles 304, clears cache on account changes and polls every 120s", () => {
   const appSrc = fs.readFileSync(path.resolve("src/web/App.jsx"), "utf8");
   assert.ok(appSrc.includes("loadWebSyncCache"));
-  assert.ok(appSrc.includes("saveWebSyncCache"));
+  assert.ok(appSrc.includes("saveWebSyncCache(undefined, {"));
   assert.ok(appSrc.includes('headers["If-None-Match"] = cached.etag'));
   assert.ok(appSrc.includes("res.status === 304"));
   assert.ok(appSrc.includes('force ? null : loadWebSyncCache()'));
@@ -1339,8 +1471,13 @@ test("Manual Sync now buttons exist and release docs match the implementation", 
   assert.ok(webStoreGuide.includes("runtime.onStartup"));
   assert.ok(webStoreGuide.includes("every 5 days"));
   assert.ok(/auto-update/i.test(webStoreGuide));
-  assert.ok(webStoreGuide.includes("never downloads or executes remote JavaScript"));
-  assert.ok(webStoreGuide.includes("SHA-256 verified"));
+  assert.ok(
+    webStoreGuide.includes(
+      "download a release ZIP that contains the bundled JavaScript"
+    )
+  );
+  assert.ok(!webStoreGuide.includes("never downloads or executes remote JavaScript"));
+  assert.ok(webStoreGuide.includes("SHA-256"));
   assert.ok(!webStoreGuide.includes("signed release ZIP"));
   assert.ok(readme.includes("every 5 days"));
   assert.ok(readme.includes("docs/releases/latest.json"));
@@ -1357,4 +1494,5 @@ test("Manual Sync now buttons exist and release docs match the implementation", 
   const vercelBuilder = fs.readFileSync(path.resolve("scripts/vercel-build.mjs"), "utf8");
   assert.ok(vercelBuilder.includes("styles\\\\.css"));
   assert.match(vercelBuilder, /latest\\\\\.json[\s\S]*max-age=3600, stale-while-revalidate=86400/);
+  assert.ok(vercelBuilder.includes("max-age=0, must-revalidate"));
 });
