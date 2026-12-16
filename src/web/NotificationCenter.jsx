@@ -54,7 +54,9 @@ export function NotificationCenter({
   const fetchNotifications = useCallback(
     async (silent = true, { force = false } = {}) => {
       if (!token) {
+        notificationSeqRef.current += 1;
         setCloudItems([]);
+        setLoading(false);
         return;
       }
       const requestId = ++notificationSeqRef.current;
@@ -124,7 +126,9 @@ export function NotificationCenter({
       } catch {
         // Keep last state offline
       } finally {
-        if (!silent && requestId === notificationSeqRef.current) {
+        // A silent request can take over from a superseded non-silent load, so
+        // the newest request always releases the loading state.
+        if (requestId === notificationSeqRef.current) {
           setLoading(false);
         }
       }
@@ -136,10 +140,13 @@ export function NotificationCenter({
     hydratedOnceRef.current = false;
     seenIdsRef.current.clear();
     if (!token) {
+      // Invalidate in-flight authenticated requests before clearing account state.
+      notificationSeqRef.current += 1;
       setCloudItems([]);
+      setLoading(false);
       etagRef.current = "";
       clearWebNotificationsCache();
-      return;
+      return undefined;
     }
     const cached = userId ? loadWebNotificationsCache(undefined, userId) : null;
     if (cached) {
@@ -153,6 +160,9 @@ export function NotificationCenter({
       etagRef.current = "";
     }
     fetchNotifications(false);
+    return () => {
+      notificationSeqRef.current += 1;
+    };
   }, [fetchNotifications, token, userId]);
 
   useEffect(() => {
@@ -199,6 +209,7 @@ export function NotificationCenter({
 
   async function handleMarkAllRead() {
     notificationSeqRef.current += 1;
+    setLoading(false);
     onMarkLocalNotificationsRead?.();
     setCloudItems((prev) => prev.map((n) => ({ ...n, read: true })));
     if (token) {
@@ -222,6 +233,7 @@ export function NotificationCenter({
 
   async function handleClearAll() {
     notificationSeqRef.current += 1;
+    setLoading(false);
     onClearLocalNotifications?.();
     setCloudItems([]);
     if (token) {

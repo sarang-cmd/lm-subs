@@ -341,7 +341,7 @@ export function App() {
             setCloudState(cached.data);
             const nextEtag = res.headers.get("etag") || cached.etag;
             if (nextEtag && nextEtag !== cached.etag) {
-              saveWebSyncCache({
+              saveWebSyncCache(undefined, {
                 etag: nextEtag,
                 data: cached.data,
                 userId: cached.userId,
@@ -368,7 +368,7 @@ export function App() {
         if (!res.ok || !data?.ok) return;
         const etag = res.headers.get("etag") || "";
         if (etag) {
-          saveWebSyncCache({
+          saveWebSyncCache(undefined, {
             etag,
             data,
             userId: data.user?.id || cached?.userId || "",
