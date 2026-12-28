@@ -1246,7 +1246,7 @@ export function App() {
               About
             </a>
             <a
-              href="/privacy.html"
+              href="/privacy"
               onClick={(e) => {
                 e.preventDefault();
                 navigate("privacy");
@@ -1255,7 +1255,7 @@ export function App() {
               Privacy policy
             </a>
             <a
-              href="/terms.html"
+              href="/terms"
               onClick={(e) => {
                 e.preventDefault();
                 navigate("terms");

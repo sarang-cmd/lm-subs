@@ -2,7 +2,7 @@
 
 Use the copy-pasteable fields below when submitting the store-ready package in the Chrome Web Store Developer Dashboard. The store zip is `docs/releases/lm-subs-v0.2.9-store.zip` (manifest at the zip root, no `lm-subs/` folder prefix), built from `extension/` at build `7d46e91cb965`. The regular download zip `docs/releases/lm-subs-v0.2.9.zip` keeps the `lm-subs/` folder for manual "Load unpacked" installs and is not the file to upload to the store.
 
-Source repository: `https://github.com/sarang-cmd/lm-subs`. Live web app: `https://lm-subs.vercel.app`. Privacy policy URL for the listing: `https://lm-subs.vercel.app/privacy.html`.
+Source repository: `https://github.com/sarang-cmd/lm-subs`. Live web app: `https://lm-subs.vercel.app`. Privacy policy URL for the listing: `https://lm-subs.vercel.app/privacy`.
 
 ---
 
@@ -100,7 +100,7 @@ Screenshots must be at least `1280x800` (or `640x400`). All four captures above 
 1. Pay the one-time $5 developer registration fee and verify the developer account.
 2. Create a new item and upload `docs/releases/lm-subs-v0.2.9-store.zip`. Confirm the dashboard reads version `0.2.9` and that `manifest.json` sits at the zip root.
 3. Paste the listing copy from section 1, set the category, and upload the four screenshots plus the `128x128` icon.
-4. Fill the Privacy tab with the justifications from section 2 and set the privacy policy URL to `https://lm-subs.vercel.app/privacy.html`.
+4. Fill the Privacy tab with the justifications from section 2 and set the privacy policy URL to `https://lm-subs.vercel.app/privacy`.
 5. Answer the single-purpose and remote-code questions with the text above.
 6. Submit for review. Typical review time is a few days. If a reviewer asks about the `*.google.com` host permission, point to the media CDN ranges the extension reads audio from and to the privacy policy.
 7. After approval, update the website download buttons and the setup guide to link to the store listing, and keep the direct `.zip` download as a fallback for users on browsers without store access.
