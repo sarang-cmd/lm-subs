@@ -77,8 +77,8 @@ const FOOTER = `    <footer class="site-footer">
           <a href="/stats">My statistics</a>
           <a href="/metrics">Public metrics</a>
           <a href="/about">About</a>
-          <a href="/privacy.html">Privacy policy</a>
-          <a href="/terms.html">Terms of service</a>
+          <a href="/privacy">Privacy policy</a>
+          <a href="/terms">Terms of service</a>
           <a href="https://github.com/sarang-cmd/lm-subs" target="_blank" rel="noopener noreferrer">GitHub source</a>
         </div>
       </div>
@@ -475,7 +475,7 @@ results.push(
           </p>
 
           <div class="row" style="margin-top: 22px; flex-wrap: wrap; gap: 10px">
-            <a class="btn btn-ink" href="/privacy.html">Read the privacy policy</a>
+            <a class="btn btn-ink" href="/privacy">Read the privacy policy</a>
             <a class="btn" href="/stats">See the metrics</a>
           </div>`,
   })
@@ -526,6 +526,13 @@ for (const r of results) {
 function writeSitemap() {
   const today = new Date().toISOString().slice(0, 10);
   const blogDir = path.join(DOCS_DIR, "blog");
+  const readPostLastmod = (route) => {
+    const file = path.join(DOCS_DIR, route, "index.html");
+    if (!fs.existsSync(file)) return null;
+    const html = fs.readFileSync(file, "utf8");
+    const match = html.match(/property="article:modified_time" content="([^"]+)"/);
+    return match ? match[1] : null;
+  };
   const posts = fs
     .readdirSync(blogDir, { withFileTypes: true })
     .filter((e) => e.isDirectory())
@@ -542,12 +549,13 @@ function writeSitemap() {
     { path: "/stats", changefreq: "monthly", priority: "0.7" },
     { path: "/metrics", changefreq: "daily", priority: "0.8" },
     { path: "/about", changefreq: "monthly", priority: "0.6" },
-    { path: "/privacy.html", changefreq: "yearly", priority: "0.3" },
-    { path: "/terms.html", changefreq: "yearly", priority: "0.3" },
+    { path: "/privacy", changefreq: "yearly", priority: "0.3" },
+    { path: "/terms", changefreq: "yearly", priority: "0.3" },
     ...posts.map((p) => ({
       path: p,
       changefreq: "monthly",
       priority: "0.8",
+      lastmod: readPostLastmod(p),
     })),
   ];
 
@@ -557,7 +565,7 @@ ${entries
   .map(
     (e) => `  <url>
     <loc>${SITE}${e.path}</loc>
-    <lastmod>${today}</lastmod>
+    <lastmod>${e.lastmod || today}</lastmod>
     <changefreq>${e.changefreq}</changefreq>
     <priority>${e.priority}</priority>
   </url>`
