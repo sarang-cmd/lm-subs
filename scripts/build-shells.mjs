@@ -198,11 +198,40 @@ function page({
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      rel="preload"
+      as="style"
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
+      onload="this.onload=null;this.rel='stylesheet'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko20yw.woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYRbKPxDcwg.woff2"
+      crossorigin
+    />
+    <style>:root{--bg-canvas:#f6f7f8;--ink-primary:#111315}html{background:#f6f7f8;color:#111315;font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}body{margin:0;background:#f6f7f8;color:#111315}</style>
+    <link
+      rel="preload"
+      as="style"
+      href="/styles.css?v=7"
+      onload="this.onload=null;this.rel='stylesheet'"
+    />
+    <noscript><link rel="stylesheet" href="/styles.css?v=7" /></noscript>
     <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
-    <link rel="stylesheet" href="/styles.css?v=6" />
     <script type="application/ld+json">${JSON.stringify({
       "@context": "https://schema.org",
       "@graph": graph,
@@ -237,7 +266,7 @@ ${clientApp ? `    <script type="module" src="/app.js?v=${APP_BUNDLE_VERSION}"><
 /* -------------------------------------------------------------------------- */
 
 function shot(src, alt, width = 1280, height = 800) {
-  return `          <figure class="product-figure"><picture><source srcset="${src}.webp?v=10" type="image/webp" /><img src="${src}.png?v=10" alt="${alt}" width="${width}" height="${height}" loading="lazy" decoding="async" /></picture></figure>`;
+  return `          <figure class="product-figure"><picture><source srcset="${src}.webp?v=10 1280w, ${src}-640w.webp?v=10 640w" sizes="(max-width: 760px) calc(100vw - 32px), 560px" type="image/webp" /><img src="${src}.png?v=10" alt="${alt}" width="${width}" height="${height}" loading="lazy" decoding="async" /></picture></figure>`;
 }
 
 const results = [];

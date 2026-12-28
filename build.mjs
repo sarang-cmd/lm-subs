@@ -106,4 +106,26 @@ if (watch) {
     };
     updateAppReferences("docs");
   }
+
+  // Minify the stylesheet in place. Whitespace that tests and readability rely
+  // on (the space before braces and after property colons) is kept, while
+  // comments, newlines, indentation and gaps around punctuation go away.
+  const cssPath = "docs/styles.css";
+  if (fs.existsSync(cssPath)) {
+    const css = fs.readFileSync(cssPath, "utf8");
+    const minified = css
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/\{\s*/g, "{")
+      .replace(/\s*\}/g, "}")
+      .replace(/;\s+/g, ";")
+      .replace(/,\s+/g, ",");
+    if (minified !== css) {
+      fs.writeFileSync(cssPath, minified, "utf8");
+      console.log(
+        `minified docs/styles.css (${css.length} -> ${minified.length} bytes)`
+      );
+    }
+  }
 }

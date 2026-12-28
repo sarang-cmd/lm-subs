@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Tabs } from "radix-ui";
-import { motion, useReducedMotion } from "motion/react";
 import { serializeSubtitles } from "../lib/subtitles.js";
 import { SAMPLE_AUDIO_OVERVIEW, SAMPLE_VIDEO_OVERVIEW } from "./demo-data.jsx";
 
@@ -12,7 +11,6 @@ function formatClock(sec) {
 }
 
 export function ScreeningStage() {
-  const prefersReducedMotion = useReducedMotion();
   const [stageMode, setStageMode] = useState("video");
   const [playing, setPlaying] = useState(false);
   const [ccEnabled, setCcEnabled] = useState(true);
@@ -113,12 +111,9 @@ export function ScreeningStage() {
             : "Sample Video Overview player: 3.4 MB audio stream, 6 cues synchronized";
 
   return (
-    <motion.section
+    <section
       className="screening-stage"
       aria-label="Interactive NotebookLM caption preview"
-      initial={prefersReducedMotion ? false : { opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
     >
       <div className="stage-topbar" style={{ flexWrap: "wrap", gap: "8px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
@@ -500,7 +495,12 @@ export function ScreeningStage() {
             </button>
           </div>
 
-          <Tabs.Content value="cues" className="stage-cue-list">
+          <Tabs.Content
+            value="cues"
+            className="stage-cue-list"
+            forceMount
+            hidden={panelTab !== "cues"}
+          >
             {activeSample.cues.map((cue) => {
               const isCurrent = cue.startSec === activeCue.startSec;
               return (
@@ -518,7 +518,7 @@ export function ScreeningStage() {
             })}
           </Tabs.Content>
 
-          <Tabs.Content value="export">
+          <Tabs.Content value="export" forceMount hidden={panelTab !== "export"}>
             <div
               style={{
                 padding: "8px 12px",
@@ -566,6 +566,6 @@ export function ScreeningStage() {
           </div>
         </Tabs.Root>
       </div>
-    </motion.section>
+    </section>
   );
 }

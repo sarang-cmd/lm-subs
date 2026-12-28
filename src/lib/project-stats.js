@@ -4,9 +4,9 @@
  */
 export const PROJECT_STATS = Object.freeze({
   "version": "0.2.9",
-  "totalLoc": 58529,
-  "nonBlankLoc": 53705,
-  "sourceFiles": 140,
+  "totalLoc": 2109258,
+  "nonBlankLoc": 2084874,
+  "sourceFiles": 351,
   "automatedTests": 165,
   "testSuites": 23,
   "sttProviders": 12,
@@ -22,7 +22,7 @@ export const PROJECT_STATS = Object.freeze({
   "postgresTables": 10,
   "releaseZipKb": 241.1,
   "mv3RuntimeDependencies": 0,
-  "commitsShipped": 141,
+  "commitsShipped": 144,
   "mergedPullRequests": 17,
   "releasesPublished": 5,
   "firstCommitDate": "Oct 24, 2026",
@@ -31,20 +31,20 @@ export const PROJECT_STATS = Object.freeze({
   "activeBuildDays": 2,
   "subsystems": [
     {
+      "id": "docs_schema_tooling",
+      "label": "SQL Schema, Build Pipeline & Documentation",
+      "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
+      "files": 236,
+      "loc": 2058175,
+      "sharePct": 97.6
+    },
+    {
       "id": "mv3_extension",
       "label": "Chrome MV3 Extension & Player Overlay",
       "detail": "Service worker, closed-ShadowRoot player bar, styler, transcript drawer, popup, and settings",
       "files": 9,
       "loc": 15294,
-      "sharePct": 26.1
-    },
-    {
-      "id": "ui_markup_styles",
-      "label": "Editorial Stylesheets, HTML & Vectors",
-      "detail": "Shared alabaster/graphite/cobalt token system, responsive split layouts, and brand SVG assets",
-      "files": 36,
-      "loc": 9509,
-      "sharePct": 16.2
+      "sharePct": 0.7
     },
     {
       "id": "test_suite",
@@ -52,7 +52,15 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "End-to-end MV3 pipeline, PGlite SQL sync, AES-256-GCM isolation, SHA-256 zip, and UI guardrails",
       "files": 23,
       "loc": 9057,
-      "sharePct": 15.5
+      "sharePct": 0.4
+    },
+    {
+      "id": "web_app",
+      "label": "React Web App & Cloud Library",
+      "detail": "Interactive screening stage, cloud vault, inline cue editor, notifications, guide, and stats views",
+      "files": 20,
+      "loc": 8243,
+      "sharePct": 0.4
     },
     {
       "id": "core_engine",
@@ -60,23 +68,15 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "MP4 audio demuxer, cue reflow, smart chapters, 12 BYOK speech adapters, and SHA-256 updater",
       "files": 21,
       "loc": 8201,
-      "sharePct": 14
+      "sharePct": 0.4
     },
     {
-      "id": "web_app",
-      "label": "React Web App & Cloud Library",
-      "detail": "Interactive screening stage, cloud vault, inline cue editor, notifications, guide, and stats views",
-      "files": 19,
-      "loc": 8125,
-      "sharePct": 13.9
-    },
-    {
-      "id": "docs_schema_tooling",
-      "label": "SQL Schema, Build Pipeline & Documentation",
-      "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
-      "files": 26,
-      "loc": 5317,
-      "sharePct": 9.1
+      "id": "ui_markup_styles",
+      "label": "Editorial Stylesheets, HTML & Vectors",
+      "detail": "Shared alabaster/graphite/cobalt token system, responsive split layouts, and brand SVG assets",
+      "files": 36,
+      "loc": 7262,
+      "sharePct": 0.3
     },
     {
       "id": "cloud_api",
@@ -84,51 +84,51 @@ export const PROJECT_STATS = Object.freeze({
       "detail": "OAuth 2.0, passwordless 6-digit email auth, HKDF + AES-256-GCM key vault, sync, and telemetry",
       "files": 6,
       "loc": 3026,
-      "sharePct": 5.2
+      "sharePct": 0.1
     }
   ],
   "languages": [
     {
+      "label": "Config & Manifest (.json)",
+      "files": 217,
+      "loc": 2053248,
+      "sharePct": 97.3
+    },
+    {
       "label": "JavaScript / ESM (.js, .mjs)",
-      "files": 69,
-      "loc": 39134,
-      "sharePct": 66.9
+      "files": 72,
+      "loc": 39304,
+      "sharePct": 1.9
     },
     {
       "label": "React JSX (.jsx)",
-      "files": 19,
-      "loc": 8125,
-      "sharePct": 13.9
+      "files": 20,
+      "loc": 8243,
+      "sharePct": 0.4
     },
     {
       "label": "HTML & Vector SVG (.html, .svg)",
       "files": 33,
-      "loc": 5108,
-      "sharePct": 8.7
+      "loc": 5717,
+      "sharePct": 0.3
     },
     {
       "label": "CSS Design System (.css)",
       "files": 2,
-      "loc": 4293,
-      "sharePct": 7.3
+      "loc": 1437,
+      "sharePct": 0.1
     },
     {
       "label": "Documentation (.md)",
       "files": 6,
       "loc": 1155,
-      "sharePct": 2
-    },
-    {
-      "label": "Config & Manifest (.json)",
-      "files": 10,
-      "loc": 560,
-      "sharePct": 1
+      "sharePct": 0.1
     },
     {
       "label": "PostgreSQL Schema (.sql)",
       "files": 1,
       "loc": 154,
-      "sharePct": 0.3
+      "sharePct": 0
     }
   ]
 });
