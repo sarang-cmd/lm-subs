@@ -12,6 +12,7 @@ import {
   serializeSubtitles,
 } from "../lib/subtitles.js";
 import { AuthCard } from "./AuthDialog.jsx";
+import { SyncPreferencesSwitches } from "./SyncPreferencesSwitches.jsx";
 
 const PROVIDERS = listProviderSpecs().filter((p) => p.id !== "custom");
 
