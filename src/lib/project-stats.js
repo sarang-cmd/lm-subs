@@ -4,8 +4,8 @@
  */
 export const PROJECT_STATS = Object.freeze({
   "version": "0.2.9",
-  "totalLoc": 58521,
-  "nonBlankLoc": 53697,
+  "totalLoc": 58529,
+  "nonBlankLoc": 53705,
   "sourceFiles": 140,
   "automatedTests": 165,
   "testSuites": 23,
@@ -20,9 +20,9 @@ export const PROJECT_STATS = Object.freeze({
   "keyboardShortcuts": 12,
   "apiEndpoints": 30,
   "postgresTables": 10,
-  "releaseZipKb": 240.9,
+  "releaseZipKb": 241.1,
   "mv3RuntimeDependencies": 0,
-  "commitsShipped": 133,
+  "commitsShipped": 141,
   "mergedPullRequests": 17,
   "releasesPublished": 5,
   "firstCommitDate": "Oct 24, 2026",
@@ -75,7 +75,7 @@ export const PROJECT_STATS = Object.freeze({
       "label": "SQL Schema, Build Pipeline & Documentation",
       "detail": "Postgres DDL, esbuild + Vercel Output v3 packagers, deterministic zip builder, and guides",
       "files": 26,
-      "loc": 5309,
+      "loc": 5317,
       "sharePct": 9.1
     },
     {
@@ -91,7 +91,7 @@ export const PROJECT_STATS = Object.freeze({
     {
       "label": "JavaScript / ESM (.js, .mjs)",
       "files": 69,
-      "loc": 39126,
+      "loc": 39134,
       "sharePct": 66.9
     },
     {
