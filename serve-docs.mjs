@@ -136,6 +136,9 @@ const server = http.createServer(async (req, res) => {
     if (normalized.startsWith("/releases/")) {
       outHeaders["Access-Control-Allow-Origin"] = "*";
     }
+    if (normalized.startsWith("/assets/screenshots/")) {
+      outHeaders["Cache-Control"] = "public, max-age=31536000, immutable";
+    }
     res.writeHead(200, outHeaders);
     fs.createReadStream(candidate).pipe(res);
   } catch (err) {

@@ -35,10 +35,39 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      rel="preload"
+      as="style"
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
+      onload="this.onload=null;this.rel='stylesheet'"
     />
-    <link rel="stylesheet" href="/styles.css?v=6" />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="https://fonts.gstatic.com/s/plusjakartasans/v12/LDIoaomQNQcsA88c7O9yZ4KMCoOg4Ko20yw.woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYRbKPxDcwg.woff2"
+      crossorigin
+    />
+    <style>:root{--bg-canvas:#f6f7f8;--ink-primary:#111315}html{background:#f6f7f8;color:#111315;font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}body{margin:0;background:#f6f7f8;color:#111315}</style>
+    <link
+      rel="preload"
+      as="style"
+      href="/styles.css?v=7"
+      onload="this.onload=null;this.rel='stylesheet'"
+    />
+    <noscript><link rel="stylesheet" href="/styles.css?v=7" /></noscript>
     <script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"SRT, VTT, or Markdown: which caption format should you export from NotebookLM?","description":"Every export format LM Subs writes, what it is actually for, and which one to pick for video editors, slide decks, study notes, or spreadsheets.","url":"https://lm-subs.vercel.app/blog/notebooklm-transcript-srt-vs-vtt-vs-markdown","mainEntityOfPage":{"@type":"WebPage","@id":"https://lm-subs.vercel.app/blog/notebooklm-transcript-srt-vs-vtt-vs-markdown"},"datePublished":"2026-10-26","dateModified":"2026-10-26","image":"https://lm-subs.vercel.app/assets/banner-social-1280x640.png?v=8","author":{"@type":"Person","name":"Sarang (@sarang-cmd)","url":"https://github.com/sarang-cmd"},"publisher":{"@type":"Organization","name":"LM Subs","url":"https://lm-subs.vercel.app","logo":{"@type":"ImageObject","url":"https://lm-subs.vercel.app/assets/icon-512.png"}},"articleSection":"Google NotebookLM captions","inLanguage":"en","keywords":"NotebookLM SRT export, WebVTT vs SRT, NotebookLM transcript markdown, caption file formats","wordCount":588,"timeRequired":"PT3M","isAccessibleForFree":true,"articleBody":"NotebookLM will not hand you a caption file, so the moment you generate captions you have to choose a format. The choice matters less than people think, but picking the wrong one costs you an afternoon of re-exporting. Here is what each format is good at. The one line answer SRT is the format everything reads SubRip files are the oldest and most widely accepted caption format in existence. A cue is a number, a line with a start and end timestamp written with a comma before the milliseconds, then the text. Every non linear editor, every hardware player, and every subtitling service accepts it. If you do not know what you need, export SRT. The trade-off is that SRT carries no styling. No bold, no italics, no positioning. For NotebookLM narration that is usually fine, because you want the words and the timing, not decoration. WebVTT is the format the web reads WebVTT is the standard behind the HTML5 track element. It looks almost identical to SRT, with a WEBVTT header line and a dot instead of a comma before the milliseconds, but it adds cue settings for position, alignment, and line count. If you are publishing the overview on a page you control, VTT is the right choice and SRT is the compatibility fallback. Plain text and Markdown are for reading, not playing Both strip the timestamps and give you continuous prose. Markdown keeps heading structure and is the fastest way to turn a twenty minute Video Overview into notes you can search, fold into a README, or paste into a wiki. Plain text is what you want when the destination cannot render anything. Export the timing formats first. You can always flatten a timed transcript into prose later, but you cannot recover timing from a Markdown file. CSV and JSON are for building on top CSV gives you one row per cue, which is the easiest way to pull a transcript into a spreadsheet, count how often a term appears, or build a vocabulary list. JSON keeps the full structure, including start and end times in seconds, and is the format to use if you plan to feed the transcript into another tool. Which one should you pick Editing the video yourself Export SRT and drop it on the timeline in your editor. Publishing on a website Export WebVTT and attach it to the video element with a track tag. Studying from the overview Export Markdown, then search it next to your source documents. Analysing the content Export CSV for spreadsheets or JSON for scripts. Unsure Export SRT. Everything can read it, and re-exporting takes one click."}</script>
     <script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Can I convert an SRT file into WebVTT later?","acceptedAnswer":{"@type":"Answer","text":"Yes. The two formats are close enough that most tools convert them without loss, and you can also re-export from LM Subs in one click because the transcript is stored locally."}},{"@type":"Question","name":"Do captions keep speaker labels when exported?","acceptedAnswer":{"@type":"Answer","text":"For Audio Overviews, yes. Speaker labels are written into the cue text so a two host podcast stays readable in any player that supports the format."}},{"@type":"Question","name":"Which format does YouTube accept?","acceptedAnswer":{"@type":"Answer","text":"YouTube accepts both SRT and WebVTT uploads, along with several others, and treats SRT as the safest common option."}}]}</script>
     <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"LM Subs","item":"https://lm-subs.vercel.app/"},{"@type":"ListItem","position":2,"name":"Blog","item":"https://lm-subs.vercel.app/blog"},{"@type":"ListItem","position":3,"name":"SRT, VTT, or Markdown: which caption format should you export from NotebookLM?","item":"https://lm-subs.vercel.app/blog/notebooklm-transcript-srt-vs-vtt-vs-markdown"}]}</script>

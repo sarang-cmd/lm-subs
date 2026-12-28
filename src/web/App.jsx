@@ -3,11 +3,9 @@ import React, {
   Suspense,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
-import { Tabs } from "radix-ui";
 import {
   clearLocalAvatarChoice,
   maskEmail,
@@ -17,14 +15,12 @@ import {
 } from "../lib/avatars.js";
 import { trackDownload } from "../lib/downloads.js";
 import { fetchWithTimeout } from "../lib/fetch-timeout.js";
-import { listProviderSpecs } from "../lib/providers/registry.js";
 import {
   clearWebNotificationsCache,
   clearWebSyncCache,
   loadWebSyncCache,
   saveWebSyncCache,
 } from "../lib/web-sync-cache.js";
-import { AuthDialog } from "./AuthDialog.jsx";
 import { BrandMark } from "./BrandMark.jsx";
 export { BrandMark };
 import { SyncPreferencesSwitches } from "./SyncPreferencesSwitches.jsx";
@@ -33,6 +29,8 @@ import { ProductShot } from "./ProductShot.jsx";
 import { ProfileMenu } from "./ProfileMenu.jsx";
 import { ScreeningStage } from "./ScreeningStage.jsx";
 
+const AuthDialog = lazy(() => import("./AuthDialog.jsx").then((module) => ({ default: module.AuthDialog })));
+const ProviderSection = lazy(() => import("./ProviderSection.jsx").then((module) => ({ default: module.ProviderSection })));
 const AboutView = lazy(() => import("./AboutView.jsx").then((module) => ({ default: module.AboutView })));
 const AdminView = lazy(() => import("./AdminView.jsx").then((module) => ({ default: module.AdminView })));
 const GuideView = lazy(() => import("./GuideView.jsx").then((module) => ({ default: module.GuideView })));
@@ -44,7 +42,6 @@ const StatsView = lazy(() => import("./StatsView.jsx").then((module) => ({ defau
 const ProjectMetricsView = lazy(() => import("./ProjectMetricsView.jsx").then((module) => ({ default: module.ProjectMetricsView })));
 
 const TOKEN_STORAGE_KEY = "lmsubs_web_session_token";
-const ALL_PROVIDERS = listProviderSpecs();
 
 /**
  * The two-by-two screenshot gallery. WebP is the primary format because it
@@ -135,21 +132,46 @@ function useGithubStars() {
   const [stars, setStars] = useState(null);
   useEffect(() => {
     let cancelled = false;
-    fetchWithTimeout(
-      fetch,
-      GITHUB_API_URL,
-      { headers: { Accept: "application/vnd.github+json" } },
-      10000
-    )
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && typeof data.stargazers_count === "number") {
-          setStars(data.stargazers_count);
-        }
-      })
-      .catch(() => {});
+    let idleId = null;
+    let timeoutId = null;
+    const requestStars = () => {
+      fetchWithTimeout(
+        fetch,
+        GITHUB_API_URL,
+        { headers: { Accept: "application/vnd.github+json" } },
+        10000
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data && typeof data.stargazers_count === "number") {
+            setStars(data.stargazers_count);
+          }
+        })
+        .catch(() => {});
+    };
+    const schedule = () => {
+      if (cancelled) return;
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(requestStars, { timeout: 3000 });
+      } else {
+        timeoutId = window.setTimeout(requestStars, 1200);
+      }
+    };
+    const afterLoad = () => {
+      if (document.readyState === "complete") {
+        schedule();
+      } else {
+        window.addEventListener("load", schedule, { once: true });
+      }
+    };
+    afterLoad();
     return () => {
       cancelled = true;
+      window.removeEventListener("load", schedule);
+      if (idleId != null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      if (timeoutId != null) window.clearTimeout(timeoutId);
     };
   }, []);
   return stars;
@@ -224,7 +246,8 @@ export function App() {
       return false;
     }
   });
-  const [providerFilter, setProviderFilter] = useState("all");
+  const [showProviders, setShowProviders] = useState(false);
+  const providersRef = useRef(null);
   const [focusedCacheKey, setFocusedCacheKey] = useState(null);
   const [localNotifications, setLocalNotifications] = useState([]);
   const [previewPrefs, setPreviewPrefs] = useState({
@@ -272,12 +295,39 @@ export function App() {
   }, []);
 
   // The tab strip scrolls sideways instead of wrapping, so bring the current
-  // tab into view on load and on navigation.
+  // tab into view on load and on navigation. The scroll is scheduled for the
+  // next frame so it never forces a synchronous layout after React's DOM write.
   const navRef = useRef(null);
   useEffect(() => {
-    const active = navRef.current?.querySelector('[aria-current="page"]');
-    active?.scrollIntoView({ inline: "center", block: "nearest" });
+    const frame = window.requestAnimationFrame(() => {
+      const active = navRef.current?.querySelector('[aria-current="page"]');
+      active?.scrollIntoView({ inline: "center", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [view]);
+
+  // The provider table and its tabs are far below the fold. Load that code
+  // only when the section approaches the viewport.
+  useEffect(() => {
+    if (showProviders) return undefined;
+    const node = providersRef.current;
+    if (!node) return undefined;
+    if (typeof window.IntersectionObserver !== "function") {
+      setShowProviders(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShowProviders(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "800px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showProviders]);
 
   useEffect(() => {
     const hash = window.location.hash || "";
@@ -541,21 +591,6 @@ export function App() {
     );
     await refreshCloud(token, { force: true });
   }
-
-  const visibleProviders = useMemo(() => {
-    if (providerFilter === "free") {
-      return ALL_PROVIDERS.filter(
-        (p) =>
-          p.badge.toLowerCase().includes("free") ||
-          p.badge.toLowerCase().includes("credit") ||
-          p.id === "custom"
-      );
-    }
-    if (providerFilter === "translate") {
-      return ALL_PROVIDERS.filter((p) => p.supportsTranslation);
-    }
-    return ALL_PROVIDERS;
-  }, [providerFilter]);
 
   return (
     <>
@@ -1031,83 +1066,15 @@ export function App() {
               </div>
             </section>
 
-            {/* 5. Supported Speech-to-Text Providers Table */}
-            <section className="section-block">
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "flex-end",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: "16px",
-                  marginBottom: "22px",
-                }}
-              >
-                <div>
-                  <h2 className="section-heading" style={{ marginBottom: "6px" }}>
-                    Twelve speech-to-text providers with automatic failover
-                  </h2>
-                  <p className="section-prose" style={{ marginBottom: 0 }}>
-                    Order your preferred providers in a queue. If your primary key hits an HTTP 429 rate limit, LM Subs retries the next configured provider automatically.
-                  </p>
-                </div>
-
-                <Tabs.Root
-                  value={providerFilter}
-                  onValueChange={setProviderFilter}
-                >
-                  <Tabs.List
-                    className="radix-tabs-list"
-                    aria-label="Filter speech-to-text providers"
-                  >
-                    <Tabs.Trigger className="radix-tabs-trigger" value="all">
-                      All ({ALL_PROVIDERS.length})
-                    </Tabs.Trigger>
-                    <Tabs.Trigger className="radix-tabs-trigger" value="free">
-                      Free tier friendly
-                    </Tabs.Trigger>
-                    <Tabs.Trigger className="radix-tabs-trigger" value="translate">
-                      Translation
-                    </Tabs.Trigger>
-                  </Tabs.List>
-                </Tabs.Root>
-              </div>
-
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Provider</th>
-                      <th>Default model</th>
-                      <th>Pricing and free tier notes</th>
-                      <th style={{ textAlign: "right" }}>Key console</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {visibleProviders.map((spec) => (
-                      <tr key={spec.id}>
-                        <td style={{ fontWeight: 600 }}>{spec.name}</td>
-                        <td>
-                          <code>{spec.defaultModel}</code>
-                        </td>
-                        <td style={{ color: "var(--ink-secondary)" }}>
-                          {spec.freeTierSummary}
-                        </td>
-                        <td style={{ textAlign: "right" }}>
-                          <a
-                            className="link"
-                            href={spec.keyUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            Console
-                          </a>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            {/* 5. Supported Speech-to-Text Providers Table (lazy, near viewport) */}
+            <section className="section-block" ref={providersRef}>
+              {showProviders ? (
+                <Suspense fallback={<div style={{ minHeight: "420px" }} aria-hidden="true" />}>
+                  <ProviderSection />
+                </Suspense>
+              ) : (
+                <div style={{ minHeight: "420px" }} aria-hidden="true" />
+              )}
             </section>
           </div>
         ) : null}
@@ -1274,15 +1241,19 @@ export function App() {
         </div>
       </footer>
 
-      <AuthDialog
-        open={authDialogOpen}
-        onOpenChange={setAuthDialogOpen}
-        onAuthenticated={handleAuthenticated}
-        oauthNotice={oauthNotice}
-        redirectAfter={
-          extConnectRequested ? "/?view=library&ext_connect=1" : "/library"
-        }
-      />
+      {authDialogOpen ? (
+        <Suspense fallback={null}>
+          <AuthDialog
+            open={authDialogOpen}
+            onOpenChange={setAuthDialogOpen}
+            onAuthenticated={handleAuthenticated}
+            oauthNotice={oauthNotice}
+            redirectAfter={
+              extConnectRequested ? "/?view=library&ext_connect=1" : "/library"
+            }
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }
